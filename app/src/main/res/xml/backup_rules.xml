@@ -8,4 +8,7 @@
     <exclude domain="sharedpref" path="chat_context_keyset_prefs.xml" />
     <exclude domain="file" path="datastore/chat_context_vault.preferences_pb" />
     <exclude domain="file" path="datastore/chat_context_prefs.preferences_pb" />
+    <exclude domain="file" path="capture_diagnostics.jsonl" />
+    <exclude domain="file" path="app_events.log" />
+    <exclude domain="file" path="last_crash.log" />
 </full-backup-content>

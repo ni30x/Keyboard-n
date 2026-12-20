@@ -27,34 +27,38 @@ object EncryptedPasswordVault {
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // Fail closed in production: never silently downgrade encrypted vault storage to plaintext memory
+            AppLogManager.log("VAULT", "Encrypted vault unavailable (${e.javaClass.simpleName}); failing closed.")
             null
         }
     }
 
     fun storeSecret(context: Context, vaultId: String, secret: String) {
         if (vaultId.isEmpty() || secret.isEmpty()) return
-        val prefs = getVaultPrefs(context)
-        if (prefs != null) {
-            prefs.edit().putString(vaultId, secret).apply()
-        } else {
+        if (useInMemoryFallbackForTests) {
             inMemoryFallback[vaultId] = secret
+            return
         }
+        val prefs = getVaultPrefs(context) ?: return
+        prefs.edit().putString(vaultId, secret).apply()
     }
 
     fun readSecret(context: Context, vaultId: String): String? {
         if (vaultId.isEmpty()) return null
-        val prefs = getVaultPrefs(context)
-        return if (prefs != null) {
-            prefs.getString(vaultId, null) ?: inMemoryFallback[vaultId]
-        } else {
-            inMemoryFallback[vaultId]
+        if (useInMemoryFallbackForTests) {
+            return inMemoryFallback[vaultId]
         }
+        val prefs = getVaultPrefs(context) ?: return null
+        return prefs.getString(vaultId, null)
     }
 
     fun deleteSecret(context: Context, vaultId: String) {
         if (vaultId.isEmpty()) return
-        inMemoryFallback.remove(vaultId)
+        if (useInMemoryFallbackForTests) {
+            inMemoryFallback.remove(vaultId)
+            return
+        }
         try {
             getVaultPrefs(context)?.edit()?.remove(vaultId)?.apply()
         } catch (_: Exception) {
@@ -63,6 +67,7 @@ object EncryptedPasswordVault {
 
     fun clearAllSecrets(context: Context) {
         inMemoryFallback.clear()
+        if (useInMemoryFallbackForTests) return
         try {
             getVaultPrefs(context)?.edit()?.clear()?.apply()
         } catch (_: Exception) {

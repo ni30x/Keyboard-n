@@ -26,6 +26,7 @@ import androidx.transition.TransitionManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -80,33 +81,52 @@ class InputHistoryActivity : SimpleActivity() {
 
     private val binding by viewBinding(ActivityInputHistoryBinding::inflate)
 
-    private val timeBlockedAdapter = TimeBlockedHistoryAdapter(
-        onCorrectionRequested = { sessionIds, currentPkg ->
-            val intent = Intent(this, AppPickerActivity::class.java).apply {
-                putExtra("EXTRA_RECORD_IDS", sessionIds.toLongArray())
-                putExtra("EXTRA_CURRENT_PACKAGE", currentPkg)
-            }
-            startActivity(intent)
-        },
-        onDeleteSessionRequested = { session ->
-            lifecycleScope.launch(Dispatchers.IO) {
-                val dao = InputHistoryDatabase.getInstance(applicationContext).inputHistoryDao()
-                dao.deleteById(session.id)
-                if (session.is_password_entry && !session.vault_entry_id.isNullOrEmpty()) {
-                    EncryptedPasswordVault.deleteSecret(applicationContext, session.vault_entry_id)
+    private val timeBlockedAdapter: TimeBlockedHistoryAdapter by lazy {
+        TimeBlockedHistoryAdapter(
+            onCorrectionRequested = { sessionIds, currentPkg ->
+                val intent = Intent(this, AppPickerActivity::class.java).apply {
+                    putExtra("EXTRA_RECORD_IDS", sessionIds.toLongArray())
+                    putExtra("EXTRA_CURRENT_PACKAGE", currentPkg)
                 }
-                withContext(Dispatchers.Main) {
-                    toast("Duplicate entry deleted")
+                startActivity(intent)
+            },
+            onDeleteSessionRequested = { session ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val deleted = try {
+                        val dao = InputHistoryDatabase.getInstance(applicationContext).inputHistoryDao()
+                        dao.deleteById(session.id)
+                        if (session.is_password_entry && !session.vault_entry_id.isNullOrEmpty()) {
+                            EncryptedPasswordVault.deleteSecret(applicationContext, session.vault_entry_id)
+                        }
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (deleted) {
+                            if (session.is_password_entry && !session.vault_entry_id.isNullOrEmpty()) {
+                                timeBlockedAdapter.clearRevealedSecret(session.vault_entry_id)
+                            }
+                            val msg = if (!session.duplicate_group_id.isNullOrEmpty()) {
+                                "Duplicate entry deleted"
+                            } else {
+                                "Session deleted"
+                            }
+                            toast(msg)
+                        } else {
+                            toast(R.string.unknown_error_occurred)
+                        }
+                    }
                 }
+            },
+            onRevealPasswordRequested = { session, currentlyRevealed ->
+                handleRevealPasswordClick(session, currentlyRevealed)
+            },
+            onCopyPasswordRequested = { session ->
+                handleCopyPasswordClick(session)
             }
-        },
-        onRevealPasswordRequested = { session, currentlyRevealed ->
-            handleRevealPasswordClick(session, currentlyRevealed)
-        },
-        onCopyPasswordRequested = { session ->
-            handleCopyPasswordClick(session)
-        }
-    )
+        )
+    }
     private lateinit var calendarAdapter: CalendarAdapter
 
     // Active session dates set for calendar indicators ("$year-$month-$day")
@@ -133,6 +153,7 @@ class InputHistoryActivity : SimpleActivity() {
     private var currentFilterStatuses: List<String>? = null // null = ALL
     private var sessionsJob: Job? = null
     private var timestampsJob: Job? = null
+    private var searchDebounceJob: Job? = null
 
     // Export & Import state
     private var pendingExportPassword = ""
@@ -211,8 +232,10 @@ class InputHistoryActivity : SimpleActivity() {
     }
 
     override fun onDestroy() {
+        searchDebounceJob?.cancel()
+        pendingExportPassword = ""
         timeBlockedAdapter.clearRevealedSecrets()
-        if (isAuthRequired) {
+        if (isAuthRequired && !isChangingConfigurations) {
             HistorySecurityManager.isUnlocked = false
         }
         super.onDestroy()
@@ -335,7 +358,11 @@ class InputHistoryActivity : SimpleActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 searchQuery = s?.toString()?.trim() ?: ""
-                loadSelectedDaySessions()
+                searchDebounceJob?.cancel()
+                searchDebounceJob = lifecycleScope.launch {
+                    delay(200L)
+                    loadSelectedDaySessions()
+                }
             }
             override fun afterTextChanged(s: android.text.Editable?) {}
         })
@@ -443,7 +470,17 @@ class InputHistoryActivity : SimpleActivity() {
                     true
                 }
                 R.id.action_change_pin -> {
-                    showSetPinDialog(isChangingPin = true)
+                    val isChanging = HistorySecurityManager.isPasswordSet(this)
+                    if (config.fingerprintUnlockEnabled && isChanging) {
+                        authenticateForProtectedAction(
+                            title = getString(R.string.change_app_vault_password),
+                            subtitle = getString(R.string.authenticate_to_change_password_capture)
+                        ) {
+                            showSetPinDialog(isChangingPin = true)
+                        }
+                    } else {
+                        showSetPinDialog(isChangingPin = isChanging)
+                    }
                     true
                 }
                 R.id.action_view_logs -> {
@@ -1390,17 +1427,28 @@ class InputHistoryActivity : SimpleActivity() {
 
     private fun executePermanentDeletion() {
         lifecycleScope.launch(Dispatchers.IO) {
-            val db = InputHistoryDatabase.getInstance(applicationContext)
-            db.inputHistoryDao().clearAll()
-            db.deletionEventDao().clearAll()
-            EncryptedPasswordVault.clearAllSecrets(applicationContext)
+            val cleared = try {
+                val db = InputHistoryDatabase.getInstance(applicationContext)
+                db.runInTransaction {
+                    db.inputHistoryDao().clearAll()
+                    db.deletionEventDao().clearAll()
+                }
+                EncryptedPasswordVault.clearAllSecrets(applicationContext)
+                true
+            } catch (_: Exception) {
+                false
+            }
 
             withContext(Dispatchers.Main) {
-                timeBlockedAdapter.clearRevealedSecrets()
-                toast(R.string.history_permanently_cleared)
-                sessionDatesSet.clear()
-                updateCalendarDisplay()
-                loadSelectedDaySessions()
+                if (cleared) {
+                    timeBlockedAdapter.clearRevealedSecrets()
+                    toast(R.string.history_permanently_cleared)
+                    sessionDatesSet.clear()
+                    updateCalendarDisplay()
+                    loadSelectedDaySessions()
+                } else {
+                    toast(R.string.unknown_error_occurred)
+                }
             }
         }
     }

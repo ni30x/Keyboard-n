@@ -2962,6 +2962,7 @@ object InputHistoryRecordingEngine {
             val numToDelete = count.coerceAtMost(liveCharIndices.size)
             val deletedChars = StringBuilder()
             var startPos = -1
+            var actualDeletedCount = 0
 
             val isAtBufferEnd = cursorPosition >= buf.length || cursorPosition <= 0
             if (isAtBufferEnd && cursorPosition >= buf.length) {
@@ -2972,6 +2973,7 @@ object InputHistoryRecordingEngine {
                         deletedChars.insert(0, ch)
                     }
                     startPos = bufferPos
+                    actualDeletedCount++
                 }
             } else {
                 val liveIndicesBeforeCursor = liveCharIndices.indices.filter { liveCharIndices[it] < cursorPosition }
@@ -2985,6 +2987,7 @@ object InputHistoryRecordingEngine {
                             deletedChars.insert(0, ch)
                         }
                         startPos = bufferPos
+                        actualDeletedCount++
                     }
                 } else {
                     for (i in 0 until numToDelete) {
@@ -2994,13 +2997,14 @@ object InputHistoryRecordingEngine {
                             deletedChars.insert(0, ch)
                         }
                         startPos = bufferPos
+                        actualDeletedCount++
                     }
                 }
             }
 
             if (deletedChars.isNotEmpty()) {
-                charCounter = (charCounter - numToDelete).coerceAtLeast(0)
-                cursorPosition = if (startPos >= 0) startPos else (cursorPosition - numToDelete).coerceAtLeast(0)
+                charCounter = (charCounter - actualDeletedCount).coerceAtLeast(0)
+                cursorPosition = if (startPos >= 0) startPos else (cursorPosition - actualDeletedCount).coerceAtLeast(0)
                 isSequentialDeletion = true
                 if (!isCurrentSessionPassword) {
                     pendingDeletions.add(
@@ -3019,7 +3023,7 @@ object InputHistoryRecordingEngine {
                         liveIndicesSize = liveCharIndices.size,
                         deletionsSize = pendingDeletions.size,
                         pkg = currentPackage,
-                        extra = "count=$count deletedLen=$numToDelete startPos=$startPos"
+                        extra = "count=$count deletedLen=$actualDeletedCount startPos=$startPos"
                     )
                 }
 
@@ -4256,7 +4260,7 @@ object InputHistoryRecordingEngine {
                                 previousLifecycleState = "ACTIVE",
                                 newLifecycleState = "PAUSED",
                                 finalizationReason = "user_dismissed",
-                                pendingChangesRemained = false
+                                pendingChangesRemained = !isTestMode
                             )
                         )
                     } else if (snapshotGracePeriodMs <= 0L) {
@@ -4271,7 +4275,7 @@ object InputHistoryRecordingEngine {
                                 previousLifecycleState = "ACTIVE",
                                 newLifecycleState = "PAUSED",
                                 finalizationReason = "immediate_checkpoint",
-                                pendingChangesRemained = false
+                                pendingChangesRemained = !isTestMode
                             )
                         )
                     } else {

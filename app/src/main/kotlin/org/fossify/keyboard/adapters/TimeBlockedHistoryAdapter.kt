@@ -39,6 +39,7 @@ class TimeBlockedHistoryAdapter(
     private val displayItems = ArrayList<TimeBlockedItem>()
     private val expandedKeys = HashSet<String>()
     private val revealedSecrets = HashMap<String, String>()
+    private val packageLabelCache = HashMap<String, String>()
     private val deletionUiState = SessionDeletionUiState()
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private var highlightedDuplicateGroupId: String? = null
@@ -51,6 +52,12 @@ class TimeBlockedHistoryAdapter(
             revealedSecrets[vaultEntryId] = plaintext
         }
         safeNotifyDataSetChanged()
+    }
+
+    fun clearRevealedSecret(vaultEntryId: String) {
+        if (vaultEntryId.isNotEmpty() && revealedSecrets.remove(vaultEntryId) != null) {
+            safeNotifyDataSetChanged()
+        }
     }
 
     fun clearRevealedSecrets() {
@@ -87,7 +94,8 @@ class TimeBlockedHistoryAdapter(
     }
 
     private fun resolvePackageLabel(context: android.content.Context, packageName: String, fallbackLabel: String): String {
-        return try {
+        packageLabelCache[packageName]?.let { return it }
+        val resolved = try {
             val pm = context.packageManager
             val info = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
                 pm.getApplicationInfo(packageName, android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
@@ -99,6 +107,8 @@ class TimeBlockedHistoryAdapter(
         } catch (_: Exception) {
             fallbackLabel
         }
+        packageLabelCache[packageName] = resolved
+        return resolved
     }
 
     private fun deduplicateByLifecycle(sessions: List<SessionWithDeletions>): List<SessionWithDeletions> {

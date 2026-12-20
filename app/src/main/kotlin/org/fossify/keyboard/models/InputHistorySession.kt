@@ -121,6 +121,10 @@ data class InputHistorySession(
     @Suppress("SENSELESS_COMPARISON")
     fun sanitizedForImport(): InputHistorySession {
         return copy(
+            app_package = app_package ?: "unknown",
+            app_label = app_label ?: "Unknown",
+            status = status ?: "LEFT_FIELD",
+            final_text = final_text ?: "",
             initial_text = initial_text ?: "",
             field_fingerprint = field_fingerprint ?: "legacy",
             record_kind = record_kind ?: "LEGACY",
