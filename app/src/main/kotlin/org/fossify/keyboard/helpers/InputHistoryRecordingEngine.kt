@@ -355,30 +355,123 @@ object InputHistoryRecordingEngine {
     }
     @Volatile
     private var activeSessionToken: Long = 0L
+    @Volatile
     private var hasCompactedOnStartup: Boolean = false
 
-    private fun enqueueDbTask(block: () -> Unit) {
+    private val saveOpIdCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val dbTaskLock = Any()
+    val dbWriteFailureCount = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /**
+     * Optional interceptor for automated reliability testing (e.g. simulating SQLiteException or CancellationException).
+     * Production leaves this null.
+     */
+    @Volatile
+    var dbWriteInterceptor: ((opId: Long, label: String, block: () -> Unit) -> Unit)? = null
+
+    fun flushPendingDbWrites(timeoutMs: Long = 5000L): Boolean {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        return try {
+            serialDbExecutor.execute { latch.countDown() }
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun enqueueDbTask(
+        opLabel: String = "db_write",
+        sessionId: String = currentLifecycleId,
+        fieldFingerprint: String? = currentFieldFingerprint,
+        onSuccess: (() -> Unit)? = null,
+        onFailure: ((Throwable) -> Unit)? = null,
+        block: () -> Unit
+    ): Long {
+        val opId = saveOpIdCounter.incrementAndGet()
+        val executeBlock: () -> Unit = {
+            try {
+                val interceptor = dbWriteInterceptor
+                if (interceptor != null) {
+                    interceptor.invoke(opId, opLabel, block)
+                } else {
+                    block()
+                }
+                onSuccess?.invoke()
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.PERSISTENCE,
+                        eventType = "${opLabel}_succeeded",
+                        sessionId = sessionId,
+                        fieldFingerprint = fieldFingerprint,
+                        eventCategory = CaptureDiagnostics.EventCategory.PERSISTENCE,
+                        saveOperationId = opId,
+                        persistenceResult = CaptureDiagnostics.PersistenceResult.SUCCEEDED,
+                        failureCategory = CaptureDiagnostics.FailureCategory.NONE,
+                        pendingChangesRemained = false
+                    )
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                dbWriteFailureCount.incrementAndGet()
+                onFailure?.invoke(ce)
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.PERSISTENCE,
+                        eventType = "${opLabel}_cancelled",
+                        sessionId = sessionId,
+                        fieldFingerprint = fieldFingerprint,
+                        eventCategory = CaptureDiagnostics.EventCategory.ERROR,
+                        saveOperationId = opId,
+                        persistenceResult = CaptureDiagnostics.PersistenceResult.CANCELLED,
+                        failureCategory = CaptureDiagnostics.FailureCategory.COROUTINE_CANCELLED,
+                        exceptionCategory = ce.javaClass.simpleName,
+                        pendingChangesRemained = true,
+                        decisionReason = "coroutine_cancelled"
+                    )
+                )
+                AppLogManager.log("IH_PERSIST", "CANCELLED op=$opId label=$opLabel sid=$sessionId exc=${ce.javaClass.simpleName}")
+                throw ce
+            } catch (e: Throwable) {
+                dbWriteFailureCount.incrementAndGet()
+                onFailure?.invoke(e)
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.PERSISTENCE,
+                        eventType = "${opLabel}_failed",
+                        sessionId = sessionId,
+                        fieldFingerprint = fieldFingerprint,
+                        eventCategory = CaptureDiagnostics.EventCategory.ERROR,
+                        saveOperationId = opId,
+                        persistenceResult = CaptureDiagnostics.PersistenceResult.FAILED,
+                        failureCategory = CaptureDiagnostics.FailureCategory.PERSISTENCE_FAILURE,
+                        exceptionCategory = e.javaClass.simpleName,
+                        pendingChangesRemained = true,
+                        decisionReason = "db_exception_retained_dirty_state"
+                    )
+                )
+                if (BuildConfig.DEBUG) {
+                    Log.e("IHDBG", "DB writer error op=$opId label=$opLabel: ${e.javaClass.simpleName}", e)
+                }
+                AppLogManager.logError("IH_PERSIST", "FAILED op=$opId label=$opLabel sid=$sessionId exc=${e.javaClass.simpleName}")
+            }
+        }
+
         if (ioDispatcher === Dispatchers.IO) {
             serialDbExecutor.execute {
-                try {
-                    block()
-                } catch (e: Exception) {
-                    if (BuildConfig.DEBUG) {
-                        Log.e("IHDBG", "Serial DB writer error: ${e.message}", e)
-                    }
+                synchronized(dbTaskLock) {
+                    executeBlock()
                 }
             }
         } else {
             scope.launch(ioDispatcher) {
-                try {
-                    block()
-                } catch (e: Exception) {
-                    if (BuildConfig.DEBUG) {
-                        Log.e("IHDBG", "Async DB writer error: ${e.message}", e)
-                    }
+                synchronized(dbTaskLock) {
+                    executeBlock()
                 }
             }
         }
+        return opId
     }
 
     private fun resolveCanonicalLifecycleIdLocked(lifecycleId: String): String {
@@ -575,11 +668,14 @@ object InputHistoryRecordingEngine {
             var actionTaken = "reconcile"
 
             if (actualStr.isEmpty() && expected.isNotEmpty()) {
-                // Host field was cleared externally (e.g. WhatsApp "Clear chat" or select-all cut)
+                // Host field was cleared externally (e.g. select-all cut or clear button)
                 actionTaken = "checkpoint_and_restart"
+                val prevLifecycle = currentLifecycleId
                 if (context != null) {
                     saveCheckpoint(context, STATUS_DRAFT)
                 }
+                // Rotate lifecycle ID so new text typed after clear does not overwrite the checkpointed draft
+                currentLifecycleId = java.util.UUID.randomUUID().toString()
                 workingBuffer?.clear()
                 liveCharIndices.clear()
                 pendingDeletions.clear()
@@ -595,11 +691,15 @@ object InputHistoryRecordingEngine {
                     CaptureDiagnostics.CaptureDiagnosticEvent(
                         source = CaptureDiagnostics.CaptureSource.RECONCILER,
                         eventType = "shadow_drift_external_clear",
-                        sessionId = currentLifecycleId,
+                        sessionId = prevLifecycle,
                         timestamp = now,
+                        fieldFingerprint = currentFieldFingerprint,
+                        eventCategory = CaptureDiagnostics.EventCategory.RECONCILIATION,
                         reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.PRESERVED_PREVIOUS_STATE,
                         failureCategory = CaptureDiagnostics.FailureCategory.NONE,
-                        captureConfidence = currentCaptureConfidence
+                        captureConfidence = currentCaptureConfidence,
+                        finalizationReason = "external_field_clear",
+                        decisionReason = "rotated_lifecycle_to_preserve_prior_draft"
                     )
                 )
             } else if (actualStr.startsWith(expected) && expected.isNotEmpty()) {
@@ -689,11 +789,13 @@ object InputHistoryRecordingEngine {
                     )
                 )
             } else {
-                // Ambiguous diff: preserve previous reliable checkpoint, mark uncertainty, and reconcile cleanly
+                // Ambiguous diff: preserve previous reliable checkpoint, rotate lifecycle, and reconcile cleanly
                 actionTaken = "checkpoint_and_restart"
+                val prevLifecycle = currentLifecycleId
                 if (context != null) {
                     saveCheckpoint(context, STATUS_DRAFT)
                 }
+                currentLifecycleId = java.util.UUID.randomUUID().toString()
                 workingBuffer?.clear()
                 val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
                 buf.append(actualStr)
@@ -716,11 +818,15 @@ object InputHistoryRecordingEngine {
                     CaptureDiagnostics.CaptureDiagnosticEvent(
                         source = CaptureDiagnostics.CaptureSource.RECONCILER,
                         eventType = "shadow_drift_ambiguous",
-                        sessionId = currentLifecycleId,
+                        sessionId = prevLifecycle,
                         timestamp = now,
+                        fieldFingerprint = currentFieldFingerprint,
+                        eventCategory = CaptureDiagnostics.EventCategory.RECONCILIATION,
                         reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.RESET_AMBIGUOUS_DRIFT,
                         failureCategory = CaptureDiagnostics.FailureCategory.RECONCILIATION_FAILURE,
-                        captureConfidence = currentCaptureConfidence
+                        captureConfidence = currentCaptureConfidence,
+                        finalizationReason = "ambiguous_shadow_drift",
+                        decisionReason = "rotated_lifecycle_to_preserve_prior_draft"
                     )
                 )
             }
@@ -900,10 +1006,13 @@ object InputHistoryRecordingEngine {
         // compact any duplicate lifecycle rows once on startup, and purge records older than retention period
         if (!isTestMode) {
             val appContext = context.applicationContext
-            val activeId = synchronized(engineLock) { currentSessionRowId }
-            val shouldCompact = !hasCompactedOnStartup
-            hasCompactedOnStartup = true
-            enqueueDbTask {
+            CaptureDiagnostics.init(appContext)
+            val (activeId, shouldCompact) = synchronized(engineLock) {
+                val compactNow = !hasCompactedOnStartup
+                hasCompactedOnStartup = true
+                currentSessionRowId to compactNow
+            }
+            enqueueDbTask(opLabel = "startup_recovery", sessionId = currentLifecycleId, fieldFingerprint = resolvedFingerprint) {
                 val db = InputHistoryDatabase.getInstance(appContext)
                 if (shouldCompact) {
                     compactAllDuplicateLifecyclesInDb(db)
@@ -1102,12 +1211,12 @@ object InputHistoryRecordingEngine {
                     Log.d("SessionKey", "key=($resolvedUserId,$resolvedPkg,$resolvedFingerprint) resume=$resumed (transient-null-ic)")
                     return
                 } else {
-                    val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                    val status = if (lastActionWasSubmit) {
                         STATUS_SENT
                     } else {
                         STATUS_LEFT_FIELD
                     }
-                    closeSession(context, status)
+                    closeSession(context, status, finalizationReason = "same_field_reopened_empty")
                 }
             } else if (isSessionPaused && charCounter > 0) {
                 // Field or app changed while paused: flush and finalize previous session accurately
@@ -1115,12 +1224,12 @@ object InputHistoryRecordingEngine {
                 pendingSnapshotJob = null
                 flushPendingVersion(context)
                 commitSnapshotRow(context)
-                val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                val status = if (lastActionWasSubmit) {
                     STATUS_SENT
                 } else {
                     STATUS_LEFT_FIELD
                 }
-                closeSession(context, status)
+                closeSession(context, status, finalizationReason = "paused_session_field_or_app_switch")
             }
 
             Log.d("SessionKey", "key=($resolvedUserId,$resolvedPkg,$resolvedFingerprint) resume=$resumed")
@@ -1133,12 +1242,12 @@ object InputHistoryRecordingEngine {
                 pendingSnapshotJob = null
                 flushPendingVersion(context)
                 commitSnapshotRow(context)
-                val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                val status = if (lastActionWasSubmit) {
                     STATUS_SENT
                 } else {
                     STATUS_LEFT_FIELD
                 }
-                closeSession(context, status)
+                closeSession(context, status, finalizationReason = "app_or_field_switch")
             } else if (isAppOrFieldSwitch) {
                 pendingVersionDebounceJob?.cancel()
                 pendingVersionDebounceJob = null
@@ -1293,7 +1402,12 @@ object InputHistoryRecordingEngine {
                     sessionId = currentLifecycleId,
                     timestamp = now,
                     contextTransition = "pkg=$resolvedPkg",
-                    captureConfidence = currentCaptureConfidence
+                    captureConfidence = currentCaptureConfidence,
+                    fieldFingerprint = resolvedFingerprint,
+                    eventCategory = CaptureDiagnostics.EventCategory.LIFECYCLE,
+                    previousLifecycleState = "IDLE",
+                    newLifecycleState = "ACTIVE",
+                    decisionReason = if (shouldReuseCachedLifecycle) "reused_cached_lifecycle" else "new_lifecycle"
                 )
             )
 
@@ -2963,7 +3077,8 @@ object InputHistoryRecordingEngine {
                     liveState = LiveState.PENDING_EMPTY
                     triggerPendingEmptyCheck(context)
                 } else {
-                    // Step 0.d / Round 2 item 1: production path for delayed empty check
+                    // Step 0.d / Round 2 item 1: production path for delayed empty check guarded by session token
+                    val token = activeSessionToken
                     liveState = LiveState.PENDING_EMPTY
                     saveCheckpoint(context, STATUS_DRAFT)
                     pendingEmptyJob?.cancel()
@@ -2971,7 +3086,11 @@ object InputHistoryRecordingEngine {
                         delay(emptyCheckDelayMs)
                         withContext(mainDispatcher) {
                             synchronized(engineLock) {
-                                if (!isRecordingActive || liveState != LiveState.PENDING_EMPTY || charCounter == 0) {
+                                if (!isRecordingActive ||
+                                    activeSessionToken != token ||
+                                    liveState != LiveState.PENDING_EMPTY ||
+                                    charCounter == 0
+                                ) {
                                     return@withContext
                                 }
                                 triggerPendingEmptyCheck(context)
@@ -3254,6 +3373,11 @@ object InputHistoryRecordingEngine {
         val imeAction = editorInfo.imeOptions and EditorInfo.IME_MASK_ACTION
         val actionId = if (rawAction != 0) rawAction else imeAction
 
+        // Navigation actions move focus between fields and must never be treated as message submissions
+        if (actionId == EditorInfo.IME_ACTION_NEXT || actionId == EditorInfo.IME_ACTION_PREVIOUS) {
+            return false
+        }
+
         val submitActions = setOf(
             EditorInfo.IME_ACTION_SEND,
             EditorInfo.IME_ACTION_GO,
@@ -3268,7 +3392,8 @@ object InputHistoryRecordingEngine {
 
     /**
      * Triggers when user presses Enter or executes an IME editor action.
-     * Phase 4: Refines terminal status with multiline submit detection and 300ms delayed field empty check.
+     * Distinguishes navigation actions (Next/Previous), multiline newlines, submit actions,
+     * and transient null InputConnection states with session-token safety.
      */
     fun onActionOrEnter(context: Context, inputConnection: InputConnection?, attribute: EditorInfo? = null) {
         synchronized(engineLock) {
@@ -3278,11 +3403,38 @@ object InputHistoryRecordingEngine {
                 val icText = if (tb != null || ta != null) "${tb ?: ""}${ta ?: ""}" else null
                 promoteSuppressedImeEditsLocked(context, icText)
             }
-            if (!isRecordingActive || charCounter == 0) return
+            if (!isRecordingActive || charCounter == 0) {
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.IME,
+                        eventType = "action_ignored_inactive_or_empty",
+                        sessionId = currentLifecycleId,
+                        fieldFingerprint = currentFieldFingerprint,
+                        eventCategory = CaptureDiagnostics.EventCategory.ACTION,
+                        decisionReason = if (!isRecordingActive) "inactive" else "empty_buffer"
+                    )
+                )
+                return
+            }
+
+            val rawAction = attribute?.actionId ?: 0
+            val imeAction = (attribute?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+            val effectiveAction = if (rawAction != 0) rawAction else imeAction
+
+            if (effectiveAction == EditorInfo.IME_ACTION_NEXT || effectiveAction == EditorInfo.IME_ACTION_PREVIOUS) {
+                lastActionWasSubmit = false
+                flushPendingVersion(context)
+                closeSession(
+                    context = context,
+                    status = STATUS_LEFT_FIELD,
+                    finalizationReason = if (effectiveAction == EditorInfo.IME_ACTION_NEXT) "ime_action_next" else "ime_action_previous"
+                )
+                recordAuditEvent("onActionOrEnter", "<navigation_action>")
+                return
+            }
 
             if (!isSubmitAction(attribute)) {
                 // Multiline Enter without opt-out: append newline and remain in DRAFT/ACTIVE.
-                // In Accessibility primary mode, TYPE_VIEW_TEXT_CHANGED delivers '\n' directly.
                 if (!isImeFallbackSuppressedForAccessibility(context)) {
                     onKeystroke("\n", context)
                     recordAuditEvent("onActionOrEnter", "\n")
@@ -3292,10 +3444,6 @@ object InputHistoryRecordingEngine {
 
             lastActionTimestamp = System.currentTimeMillis()
             lastActionWasSubmit = true
-
-            val rawAction = attribute?.actionId ?: 0
-            val imeAction = (attribute?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
-            val effectiveAction = if (rawAction != 0) rawAction else imeAction
 
             fun determineStatus(isEmpty: Boolean): String {
                 return if (isEmpty) {
@@ -3313,26 +3461,60 @@ object InputHistoryRecordingEngine {
 
             if (inputConnection != null && currentLength == 0) {
                 cancelPendingEmpty()
-                closeSession(context, STATUS_SENT)
+                closeSession(context, STATUS_SENT, finalizationReason = "submit_action_cleared_field")
             } else if (emptyCheckDelayMs <= 0L) {
                 saveCheckpoint(context, STATUS_DRAFT)
                 if (inputConnection != null) {
                     cancelPendingEmpty()
-                    closeSession(context, determineStatus(currentLength == 0))
+                    closeSession(context, determineStatus(currentLength == 0), finalizationReason = "submit_action_immediate_check")
                 }
             } else {
+                val token = activeSessionToken
                 saveCheckpoint(context, STATUS_DRAFT)
                 pendingEmptyJob?.cancel()
                 pendingEmptyJob = scope.launch(ioDispatcher) {
                     delay(emptyCheckDelayMs)
                     withContext(mainDispatcher) {
                         synchronized(engineLock) {
-                            if (!isRecordingActive || charCounter == 0) return@withContext
-                            val tb = inputConnection?.getTextBeforeCursor(200, 0)
-                            val ta = inputConnection?.getTextAfterCursor(200, 0)
+                            if (!isRecordingActive || activeSessionToken != token || charCounter == 0) {
+                                return@withContext
+                            }
+                            if (inputConnection == null) {
+                                saveCheckpoint(context, STATUS_DRAFT)
+                                CaptureDiagnostics.record(
+                                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                                        source = CaptureDiagnostics.CaptureSource.IME,
+                                        eventType = "submit_empty_check_deferred",
+                                        sessionId = currentLifecycleId,
+                                        fieldFingerprint = currentFieldFingerprint,
+                                        eventCategory = CaptureDiagnostics.EventCategory.ACTION,
+                                        failureCategory = CaptureDiagnostics.FailureCategory.UNAVAILABLE_TEXT_STATE,
+                                        pendingChangesRemained = true,
+                                        decisionReason = "null_input_connection_deferred"
+                                    )
+                                )
+                                return@withContext
+                            }
+                            val tb = inputConnection.getTextBeforeCursor(200, 0)
+                            val ta = inputConnection.getTextAfterCursor(200, 0)
+                            if (tb == null && ta == null) {
+                                saveCheckpoint(context, STATUS_DRAFT)
+                                CaptureDiagnostics.record(
+                                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                                        source = CaptureDiagnostics.CaptureSource.IME,
+                                        eventType = "submit_empty_check_deferred",
+                                        sessionId = currentLifecycleId,
+                                        fieldFingerprint = currentFieldFingerprint,
+                                        eventCategory = CaptureDiagnostics.EventCategory.ACTION,
+                                        failureCategory = CaptureDiagnostics.FailureCategory.UNAVAILABLE_TEXT_STATE,
+                                        pendingChangesRemained = true,
+                                        decisionReason = "ic_returned_null_text_deferred"
+                                    )
+                                )
+                                return@withContext
+                            }
                             val len = (tb?.length ?: 0) + (ta?.length ?: 0)
-                            val isEmpty = if (inputConnection != null) len == 0 else false
-                            closeSession(context, determineStatus(isEmpty))
+                            closeSession(context, determineStatus(len == 0), finalizationReason = "submit_action_delayed_check")
                         }
                     }
                 }
@@ -3345,44 +3527,53 @@ object InputHistoryRecordingEngine {
      * Executes delayed empty check (Step 0.d / 3.4.a).
      */
     fun triggerPendingEmptyCheck(context: Context) {
-        if (!isRecordingActive || liveState != LiveState.PENDING_EMPTY) return
-        val status = if (sawSelectionDelete || isSequentialDeletion) {
-            STATUS_DISCARDED
-        } else {
-            STATUS_CLEARED_UNKNOWN
+        synchronized(engineLock) {
+            if (!isRecordingActive || liveState != LiveState.PENDING_EMPTY) return
+            val status = if (sawSelectionDelete || isSequentialDeletion) {
+                STATUS_DISCARDED
+            } else {
+                STATUS_CLEARED_UNKNOWN
+            }
+            closeSession(context, status, finalizationReason = "pending_empty_check")
         }
-        closeSession(context, status)
     }
 
     fun checkAndCommitVersion(context: Context?, isWordBoundary: Boolean) {
-        val currentText = getLiveShadowText()
-        if (currentText.isEmpty() || currentText == lastVersionText) return
+        synchronized(engineLock) {
+            val currentText = getLiveShadowTextLocked()
+            if (currentText.isEmpty() || currentText == lastVersionText) return
 
-        val now = System.currentTimeMillis()
-        if (!isWordBoundary && (now - lastVersionAt < 500L)) {
-            pendingVersionDebounceJob?.cancel()
-            pendingVersionDebounceJob = scope.launch(ioDispatcher) {
-                delay(500L)
-                withContext(mainDispatcher) {
-                    synchronized(engineLock) {
-                        checkAndCommitVersion(context, false)
+            val now = System.currentTimeMillis()
+            if (!isWordBoundary && (now - lastVersionAt < 500L)) {
+                val token = activeSessionToken
+                pendingVersionDebounceJob?.cancel()
+                pendingVersionDebounceJob = scope.launch(ioDispatcher) {
+                    delay(500L)
+                    withContext(mainDispatcher) {
+                        synchronized(engineLock) {
+                            if (activeSessionToken == token && isRecordingActive) {
+                                checkAndCommitVersion(context, false)
+                            }
+                        }
                     }
                 }
+                return
             }
-            return
-        }
 
-        pendingVersionDebounceJob?.cancel()
-        pendingVersionDebounceJob = null
-        commitVersionRow(context, currentText, now)
+            pendingVersionDebounceJob?.cancel()
+            pendingVersionDebounceJob = null
+            commitVersionRow(context, currentText, now)
+        }
     }
 
     fun flushPendingVersion(context: Context?) {
-        val currentText = getLiveShadowText()
-        pendingVersionDebounceJob?.cancel()
-        pendingVersionDebounceJob = null
-        if (!isRecordingActive || currentText.isEmpty() || currentText == lastVersionText) return
-        commitVersionRow(context, currentText, System.currentTimeMillis())
+        synchronized(engineLock) {
+            val currentText = getLiveShadowTextLocked()
+            pendingVersionDebounceJob?.cancel()
+            pendingVersionDebounceJob = null
+            if (!isRecordingActive || currentText.isEmpty() || currentText == lastVersionText) return
+            commitVersionRow(context, currentText, System.currentTimeMillis())
+        }
     }
 
     private fun upsertTestCommittedSessionLocked(session: InputHistorySession): InputHistorySession {
@@ -3462,11 +3653,12 @@ object InputHistoryRecordingEngine {
         } else {
             rawSession
         }
-        val dupChecked = checkAndAssignDuplicateGroup(db, sessionWithResolvedLifecycle)
-        var persistedRowId = dupChecked.id
-        var persistedStartTs = dupChecked.start_timestamp
+        var dupChecked = sessionWithResolvedLifecycle
+        var persistedRowId = sessionWithResolvedLifecycle.id
+        var persistedStartTs = sessionWithResolvedLifecycle.start_timestamp
 
         db.runInTransaction {
+            dupChecked = checkAndAssignDuplicateGroup(db, sessionWithResolvedLifecycle)
             val dao = db.inputHistoryDao()
             val delDao = db.deletionEventDao()
             val corrDao = db.attributionCorrectionDao()
@@ -3645,14 +3837,19 @@ object InputHistoryRecordingEngine {
                 ),
                 isPassword = isPassword
             )
-            val resyncList = if (!isPassword && needsDeletionResync) {
-                needsDeletionResync = false
-                persistedDeletionsCount = pendingDeletions.size
+            val hadResync = !isPassword && needsDeletionResync
+            val resyncList = if (hadResync) {
                 ArrayList(pendingDeletions)
             } else null
+            val prevLastVersionText = lastVersionText
+            val prevLastVersionAt = lastVersionAt
 
             lastVersionAt = now
             lastVersionText = currentText
+            if (isTestMode && hadResync) {
+                needsDeletionResync = false
+                persistedDeletionsCount = pendingDeletions.size
+            }
             recordFieldLifecycleCacheLocked(
                 key = sessionFieldKey,
                 lifecycleId = resolvedLifecycle,
@@ -3664,11 +3861,21 @@ object InputHistoryRecordingEngine {
                 isPasswordEntry = isPassword,
                 vaultEntryId = vaultId
             )
-            DataQuad(s, activeSessionToken, sessionFieldKey, Pair(if (isPassword) currentText else null, resyncList))
+            DataQuad(
+                s,
+                activeSessionToken,
+                sessionFieldKey,
+                VersionDispatchExtra(
+                    rawSecret = if (isPassword) currentText else null,
+                    resyncList = resyncList,
+                    prevVersionText = prevLastVersionText,
+                    prevVersionAt = prevLastVersionAt
+                )
+            )
         }
 
-        val rawSecretToVault = extraData.first
-        val resyncList = extraData.second
+        val rawSecretToVault = extraData.rawSecret
+        val resyncList = extraData.resyncList
 
         if (isTestMode) {
             if (context != null && session.is_password_entry && session.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
@@ -3696,7 +3903,34 @@ object InputHistoryRecordingEngine {
             onVersionCommittedForTest?.invoke(persisted)
         } else if (context != null) {
             val appContext = context.applicationContext
-            enqueueDbTask {
+            enqueueDbTask(
+                opLabel = "commit_version",
+                sessionId = session.lifecycle_id,
+                fieldFingerprint = session.field_fingerprint,
+                onSuccess = {
+                    if (resyncList != null) {
+                        synchronized(engineLock) {
+                            if (activeSessionToken == sessionToken) {
+                                needsDeletionResync = false
+                                persistedDeletionsCount = maxOf(persistedDeletionsCount, resyncList.size)
+                            }
+                        }
+                    }
+                },
+                onFailure = {
+                    synchronized(engineLock) {
+                        if (activeSessionToken == sessionToken) {
+                            if (resyncList != null) {
+                                needsDeletionResync = true
+                            }
+                            if (lastVersionText == extraData.rawSecret || lastVersionText == session.final_text) {
+                                lastVersionText = extraData.prevVersionText
+                                lastVersionAt = extraData.prevVersionAt
+                            }
+                        }
+                    }
+                }
+            ) {
                 if (session.is_password_entry && session.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
                     PasswordCaptureService.storeCapturedPassword(appContext, session.vault_entry_id, rawSecretToVault)
                 }
@@ -3705,6 +3939,13 @@ object InputHistoryRecordingEngine {
             }
         }
     }
+
+    private data class VersionDispatchExtra(
+        val rawSecret: String?,
+        val resyncList: List<PendingDeletion>?,
+        val prevVersionText: String,
+        val prevVersionAt: Long
+    )
 
     private data class DataQuad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
@@ -3760,16 +4001,20 @@ object InputHistoryRecordingEngine {
                 isPassword = isPassword
             )
             val resyncList = if (!isPassword && needsDeletionResync) {
-                needsDeletionResync = false
-                persistedDeletionsCount = pendingDeletions.size
                 ArrayList(pendingDeletions)
             } else null
             val newDels = if (resyncList == null && !isPassword && pendingDeletions.size > persistedDeletionsCount) {
-                ArrayList(pendingDeletions.subList(persistedDeletionsCount, pendingDeletions.size)).also {
-                    persistedDeletionsCount += it.size
-                }
+                ArrayList(pendingDeletions.subList(persistedDeletionsCount, pendingDeletions.size))
             } else {
                 emptyList()
+            }
+            if (isTestMode) {
+                if (resyncList != null) {
+                    needsDeletionResync = false
+                    persistedDeletionsCount = pendingDeletions.size
+                } else if (newDels.isNotEmpty()) {
+                    persistedDeletionsCount += newDels.size
+                }
             }
             recordFieldLifecycleCacheLocked(
                 key = sessionFieldKey,
@@ -3817,7 +4062,30 @@ object InputHistoryRecordingEngine {
             onSnapshotCommittedForTest?.invoke(persisted)
         } else if (context != null) {
             val appContext = context.applicationContext
-            enqueueDbTask {
+            enqueueDbTask(
+                opLabel = "commit_snapshot",
+                sessionId = sessionSnapshot.lifecycle_id,
+                fieldFingerprint = sessionSnapshot.field_fingerprint,
+                onSuccess = {
+                    synchronized(engineLock) {
+                        if (activeSessionToken == sessionInfo.first) {
+                            if (resyncList != null) {
+                                needsDeletionResync = false
+                                persistedDeletionsCount = maxOf(persistedDeletionsCount, resyncList.size)
+                            } else if (allDels.isNotEmpty()) {
+                                persistedDeletionsCount = (persistedDeletionsCount + allDels.size).coerceAtMost(pendingDeletions.size)
+                            }
+                        }
+                    }
+                },
+                onFailure = {
+                    synchronized(engineLock) {
+                        if (activeSessionToken == sessionInfo.first && (resyncList != null || allDels.isNotEmpty())) {
+                            needsDeletionResync = true
+                        }
+                    }
+                }
+            ) {
                 if (sessionSnapshot.is_password_entry && sessionSnapshot.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
                     PasswordCaptureService.storeCapturedPassword(appContext, sessionSnapshot.vault_entry_id, rawSecretToVault)
                 }
@@ -3828,9 +4096,38 @@ object InputHistoryRecordingEngine {
     }
 
     fun onUserDismissedKeyboard(context: Context?) {
-        pendingSnapshotJob?.cancel()
-        pendingSnapshotJob = null
-        commitSnapshotRow(context)
+        synchronized(engineLock) {
+            pendingSnapshotJob?.cancel()
+            pendingSnapshotJob = null
+            commitSnapshotRow(context)
+        }
+    }
+
+    fun onServiceDestroy(context: Context?) {
+        synchronized(engineLock) {
+            if (!isRecordingActive) return
+            if (pendingSuppressedImeEdits.isNotEmpty()) {
+                promoteSuppressedImeEditsLocked(context)
+            }
+            flushPendingVersion(context)
+            if (charCounter > 0) {
+                isSessionPaused = true
+                commitSnapshotRow(context)
+            }
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "service_destroy_flush",
+                    sessionId = currentLifecycleId,
+                    fieldFingerprint = currentFieldFingerprint,
+                    eventCategory = CaptureDiagnostics.EventCategory.LIFECYCLE,
+                    previousLifecycleState = "ACTIVE",
+                    newLifecycleState = if (charCounter > 0) "PAUSED_FLUSHED" else "IDLE",
+                    finalizationReason = "service_on_destroy",
+                    pendingChangesRemained = charCounter > 0
+                )
+            )
+        }
     }
 
     fun checkAndAssignDuplicateGroup(
@@ -3944,21 +4241,48 @@ object InputHistoryRecordingEngine {
             if (context != null && buf != null && buf.isNotEmpty()) {
                 flushPendingVersion(context)
                 if (charCounter > 0 && (!isTestMode || testPauseSessionsOnFinish || userDismissed)) {
-                    // Step 0.b & Sub-phase 3.5: Mark session paused and persist draft checkpoint to DB
+                    // Mark session paused and persist canonically without redundant double-write
                     isSessionPaused = true
-                    saveCheckpoint(context, STATUS_DRAFT)
 
                     if (userDismissed) {
                         commitSnapshotRow(context)
+                        CaptureDiagnostics.record(
+                            CaptureDiagnostics.CaptureDiagnosticEvent(
+                                source = CaptureDiagnostics.CaptureSource.IME,
+                                eventType = "finish_input_paused_snapshot",
+                                sessionId = currentLifecycleId,
+                                fieldFingerprint = currentFieldFingerprint,
+                                eventCategory = CaptureDiagnostics.EventCategory.LIFECYCLE,
+                                previousLifecycleState = "ACTIVE",
+                                newLifecycleState = "PAUSED",
+                                finalizationReason = "user_dismissed",
+                                pendingChangesRemained = false
+                            )
+                        )
                     } else if (snapshotGracePeriodMs <= 0L) {
-                        commitSnapshotRow(context)
+                        saveCheckpoint(context, STATUS_DRAFT)
+                        CaptureDiagnostics.record(
+                            CaptureDiagnostics.CaptureDiagnosticEvent(
+                                source = CaptureDiagnostics.CaptureSource.IME,
+                                eventType = "finish_input_paused_checkpoint",
+                                sessionId = currentLifecycleId,
+                                fieldFingerprint = currentFieldFingerprint,
+                                eventCategory = CaptureDiagnostics.EventCategory.LIFECYCLE,
+                                previousLifecycleState = "ACTIVE",
+                                newLifecycleState = "PAUSED",
+                                finalizationReason = "immediate_checkpoint",
+                                pendingChangesRemained = false
+                            )
+                        )
                     } else {
+                        saveCheckpoint(context, STATUS_DRAFT)
+                        val token = activeSessionToken
                         pendingSnapshotJob?.cancel()
                         pendingSnapshotJob = scope.launch(ioDispatcher) {
                             delay(snapshotGracePeriodMs)
                             withContext(mainDispatcher) {
                                 synchronized(engineLock) {
-                                    if (isRecordingActive && charCounter > 0) {
+                                    if (isRecordingActive && activeSessionToken == token && charCounter > 0) {
                                         commitSnapshotRow(context)
                                     }
                                 }
@@ -3967,12 +4291,12 @@ object InputHistoryRecordingEngine {
                     }
                     return
                 } else {
-                    val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                    val status = if (lastActionWasSubmit) {
                         STATUS_SENT
                     } else {
                         STATUS_LEFT_FIELD
                     }
-                    closeSession(context, status)
+                    closeSession(context, status, finalizationReason = if (userDismissed) "finish_input_dismissed" else "finish_input")
                 }
             } else if (!userDismissed && isAccessibilitySessionActive && (System.currentTimeMillis() - lastAccessibilityStartAtMs) < 600L) {
                 // Transient IME onFinishInput during rapid Activity/Fragment switch while Accessibility holds focus
@@ -4035,21 +4359,17 @@ object InputHistoryRecordingEngine {
             )
 
             val resyncList = if (!isTestMode && !isPassword && needsDeletionResync) {
-                needsDeletionResync = false
-                persistedDeletionsCount = pendingDeletions.size
                 ArrayList(pendingDeletions)
             } else null
 
             val dels = if (resyncList == null && !isPassword && pendingDeletions.size > persistedDeletionsCount) {
-                ArrayList(pendingDeletions.subList(persistedDeletionsCount, pendingDeletions.size)).also {
-                    if (!isTestMode) {
-                        persistedDeletionsCount += it.size
-                    }
-                }
+                ArrayList(pendingDeletions.subList(persistedDeletionsCount, pendingDeletions.size))
             } else {
                 emptyList()
             }
 
+            val prevCheckpointTs = lastCheckpointTimestamp
+            val prevCheckpointCount = lastCheckpointKeystrokeCount
             lastCheckpointTimestamp = now
             lastCheckpointKeystrokeCount = charCounter
             recordFieldLifecycleCacheLocked(
@@ -4063,7 +4383,7 @@ object InputHistoryRecordingEngine {
                 isPasswordEntry = isPassword,
                 vaultEntryId = vaultId
             )
-            SnapshotDispatch(session, dels, Pair(activeSessionToken, sessionFieldKey), if (isPassword) fullText else null, resyncList)
+            CheckpointDispatch(session, dels, Pair(activeSessionToken, sessionFieldKey), if (isPassword) fullText else null, resyncList, prevCheckpointTs, prevCheckpointCount)
         }
 
         val sessionSnapshot = dispatch.session
@@ -4080,7 +4400,34 @@ object InputHistoryRecordingEngine {
 
         if (!isTestMode) {
             val appContext = context.applicationContext
-            enqueueDbTask {
+            enqueueDbTask(
+                opLabel = "save_checkpoint",
+                sessionId = sessionSnapshot.lifecycle_id,
+                fieldFingerprint = sessionSnapshot.field_fingerprint,
+                onSuccess = {
+                    synchronized(engineLock) {
+                        if (activeSessionToken == sessionInfo.first) {
+                            if (resyncList != null) {
+                                needsDeletionResync = false
+                                persistedDeletionsCount = maxOf(persistedDeletionsCount, resyncList.size)
+                            } else if (newDeletions.isNotEmpty()) {
+                                persistedDeletionsCount = (persistedDeletionsCount + newDeletions.size).coerceAtMost(pendingDeletions.size)
+                            }
+                        }
+                    }
+                },
+                onFailure = {
+                    synchronized(engineLock) {
+                        if (activeSessionToken == sessionInfo.first) {
+                            if (resyncList != null || newDeletions.isNotEmpty()) {
+                                needsDeletionResync = true
+                            }
+                            lastCheckpointTimestamp = dispatch.prevCheckpointTs
+                            lastCheckpointKeystrokeCount = dispatch.prevCheckpointCount
+                        }
+                    }
+                }
+            ) {
                 if (sessionSnapshot.is_password_entry && sessionSnapshot.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
                     PasswordCaptureService.storeCapturedPassword(appContext, sessionSnapshot.vault_entry_id, rawSecretToVault)
                 }
@@ -4089,6 +4436,16 @@ object InputHistoryRecordingEngine {
             }
         }
     }
+
+    private data class CheckpointDispatch(
+        val session: InputHistorySession,
+        val newDeletions: List<PendingDeletion>,
+        val sessionInfo: Pair<Long, String>,
+        val rawSecret: String?,
+        val resyncAllDeletions: List<PendingDeletion>?,
+        val prevCheckpointTs: Long,
+        val prevCheckpointCount: Int
+    )
 
     private data class CloseSessionData(
         val session: InputHistorySession,
@@ -4103,7 +4460,7 @@ object InputHistoryRecordingEngine {
         val resyncAllDeletions: List<PendingDeletion>? = null
     )
 
-    private fun closeSession(context: Context, status: String) {
+    private fun closeSession(context: Context, status: String, finalizationReason: String = "unspecified") {
         pendingVersionDebounceJob?.cancel()
         pendingSnapshotJob?.cancel()
 
@@ -4288,7 +4645,11 @@ object InputHistoryRecordingEngine {
 
         if (!isTestMode) {
             val appContext = context.applicationContext
-            enqueueDbTask {
+            val opId = enqueueDbTask(
+                opLabel = "close_session",
+                sessionId = closeData.session.lifecycle_id,
+                fieldFingerprint = closeData.session.field_fingerprint
+            ) {
                 if (closeData.session.is_password_entry && closeData.session.vault_entry_id != null && !closeData.rawSecretToVault.isNullOrEmpty()) {
                     PasswordCaptureService.storeCapturedPassword(appContext, closeData.session.vault_entry_id, closeData.rawSecretToVault)
                 }
@@ -4313,6 +4674,40 @@ object InputHistoryRecordingEngine {
                     }
                 }
             }
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "session_closed",
+                    sessionId = closeData.session.lifecycle_id,
+                    timestamp = closeData.session.end_timestamp,
+                    fieldFingerprint = closeData.session.field_fingerprint,
+                    eventCategory = CaptureDiagnostics.EventCategory.LIFECYCLE,
+                    previousLifecycleState = "ACTIVE",
+                    newLifecycleState = closeData.session.status,
+                    saveOperationId = opId,
+                    persistenceResult = CaptureDiagnostics.PersistenceResult.PENDING,
+                    finalizationReason = finalizationReason,
+                    pendingChangesRemained = true,
+                    decisionReason = closeData.session.status
+                )
+            )
+        } else {
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "session_closed",
+                    sessionId = closeData.session.lifecycle_id,
+                    timestamp = closeData.session.end_timestamp,
+                    fieldFingerprint = closeData.session.field_fingerprint,
+                    eventCategory = CaptureDiagnostics.EventCategory.LIFECYCLE,
+                    previousLifecycleState = "ACTIVE",
+                    newLifecycleState = closeData.session.status,
+                    persistenceResult = CaptureDiagnostics.PersistenceResult.SUCCEEDED,
+                    finalizationReason = finalizationReason,
+                    pendingChangesRemained = false,
+                    decisionReason = closeData.session.status
+                )
+            )
         }
     }
 
@@ -4514,6 +4909,8 @@ object InputHistoryRecordingEngine {
             activeSessionToken++
             hasCompactedOnStartup = false
         }
+        dbWriteInterceptor = null
+        dbWriteFailureCount.set(0L)
         mainDispatcher = Dispatchers.Main
         ioDispatcher = Dispatchers.IO
     }

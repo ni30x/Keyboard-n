@@ -29,8 +29,8 @@ object IhDebug {
         val formatted = "seq=$seq ts=$ts sid=$sessionId ev=$event cc=$charCounter blen=$bufferLen live=$liveIndicesSize dels=$deletionsSize pkg=$pkg$extraStr"
         if (BuildConfig.DEBUG) {
             Log.d(TAG, formatted)
+            AppLogManager.log(TAG, formatted)
         }
-        AppLogManager.log(TAG, formatted)
     }
 
     fun logBypass(action: String, length: Int, extra: String = "") {
@@ -40,8 +40,8 @@ object IhDebug {
         val formatted = "seq=$seq ts=$ts ev=$action BYPASS len=$length$extraStr"
         if (BuildConfig.DEBUG) {
             Log.d(TAG, formatted)
+            AppLogManager.log(TAG, formatted)
         }
-        AppLogManager.log(TAG, formatted)
     }
 
     fun logSelection(
@@ -57,7 +57,7 @@ object IhDebug {
         val formatted = "seq=$seq ts=$ts ev=onUpdateSelection sel=[$oldStart,$oldEnd]->[$newStart,$newEnd] cand=[$candStart,$candEnd]"
         if (BuildConfig.DEBUG) {
             Log.d(TAG, formatted)
+            AppLogManager.log(TAG, formatted)
         }
-        AppLogManager.log(TAG, formatted)
     }
 }

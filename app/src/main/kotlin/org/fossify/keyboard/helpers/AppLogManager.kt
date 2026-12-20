@@ -11,19 +11,35 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 object AppLogManager {
     private const val TAG = "AppLogManager"
     private const val MAX_MEMORY_LOGS = 1000
     private const val MAX_FILE_SIZE_BYTES = 250_000L // 250 KB
+    private const val TRUNCATE_KEEP_BYTES = 50_000
     private const val CRASH_FILE_NAME = "last_crash.log"
     private const val EVENT_LOG_FILE_NAME = "app_events.log"
 
     private val logBuffer = ConcurrentLinkedDeque<String>()
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+
+    @Volatile
     private var appContext: Context? = null
+
+    @Volatile
     private var isInitialized = false
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private val fileExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "AppLogManager-Writer").apply { isDaemon = true }
+    }
+    private val fileIoLock = Any()
+
+    val writeFailureCount = AtomicLong(0L)
 
     @Volatile
     var onNewLogListener: ((String) -> Unit)? = null
@@ -31,16 +47,19 @@ object AppLogManager {
     fun init(context: Context) {
         appContext = context.applicationContext ?: context
         if (isInitialized) return
-        isInitialized = true
+        synchronized(this) {
+            if (isInitialized) return
+            isInitialized = true
 
-        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            try {
-                recordCrash(thread, throwable)
-            } catch (e: Throwable) {
-                Log.e(TAG, "Failed to record crash: ${e.message}")
-            } finally {
-                defaultHandler?.uncaughtException(thread, throwable)
+            val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                try {
+                    recordCrash(thread, throwable)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Failed to record crash: ${e.javaClass.simpleName}")
+                } finally {
+                    defaultHandler?.uncaughtException(thread, throwable)
+                }
             }
         }
 
@@ -56,14 +75,23 @@ object AppLogManager {
             logBuffer.pollFirst()
         }
 
-        appendToFile(entry)
+        val ctx = appContext
+        if (ctx != null) {
+            fileExecutor.execute {
+                appendToFile(ctx, entry)
+            }
+        }
 
         val listener = onNewLogListener
         if (listener != null) {
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                listener(entry)
-            } else {
-                mainHandler.post { listener(entry) }
+            try {
+                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                    listener(entry)
+                } else {
+                    mainHandler.post { listener(entry) }
+                }
+            } catch (_: Throwable) {
+                // Unit tests without a Looper ignore UI callback dispatching
             }
         }
     }
@@ -98,14 +126,17 @@ object AppLogManager {
         try {
             val ctx = appContext
             if (ctx != null) {
-                val crashFile = File(ctx.filesDir, CRASH_FILE_NAME)
-                crashFile.writeText(crashReport)
+                synchronized(fileIoLock) {
+                    val crashFile = File(ctx.filesDir, CRASH_FILE_NAME)
+                    crashFile.writeText(crashReport)
+                }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error writing crash file: ${e.message}")
+            writeFailureCount.incrementAndGet()
+            Log.e(TAG, "Error writing crash file: ${e.javaClass.simpleName}")
         }
 
-        log("FATAL_CRASH", "Uncaught exception on thread ${thread.name}: ${throwable.message}\n$stackTrace")
+        log("FATAL_CRASH", "Uncaught exception on thread ${thread.name}: ${throwable.javaClass.simpleName}\n$stackTrace")
     }
 
     fun hasCrash(): Boolean {
@@ -121,10 +152,21 @@ object AppLogManager {
             try {
                 crashFile.readText()
             } catch (e: Exception) {
-                "Error reading crash file: ${e.message}"
+                "Error reading crash file: ${e.javaClass.simpleName}"
             }
         } else {
             null
+        }
+    }
+
+    fun flushPendingWrites(timeoutMs: Long = 2000L): Boolean {
+        val latch = CountDownLatch(1)
+        fileExecutor.execute { latch.countDown() }
+        return try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
         }
     }
 
@@ -133,6 +175,7 @@ object AppLogManager {
         sb.appendLine("================ FOSSIFY KEYBOARD DIAGNOSTIC LOG ================")
         sb.appendLine("Generated At: ${synchronized(timeFormat) { timeFormat.format(Date()) }}")
         sb.appendLine(buildDeviceInfo())
+        sb.appendLine("Log Write Failures: ${writeFailureCount.get()}")
         sb.appendLine("==================================================================")
         sb.appendLine()
 
@@ -147,18 +190,23 @@ object AppLogManager {
         }
 
         sb.appendLine("===================== RECENT EVENT LOGS =====================")
+        val fileLogs = readEventLogFile().trimEnd()
         val inMemoryLogs = logBuffer.toList()
-        if (inMemoryLogs.isNotEmpty()) {
+        if (fileLogs.isNotEmpty() || inMemoryLogs.isNotEmpty()) {
+            val combined = LinkedHashSet<String>()
+            if (fileLogs.isNotEmpty()) {
+                for (line in fileLogs.lineSequence()) {
+                    if (line.isNotEmpty()) combined.add(line)
+                }
+            }
             for (line in inMemoryLogs) {
+                combined.add(line)
+            }
+            for (line in combined) {
                 sb.appendLine(line)
             }
         } else {
-            val fileLogs = readEventLogFile()
-            if (fileLogs.isNotEmpty()) {
-                sb.appendLine(fileLogs)
-            } else {
-                sb.appendLine("(No event logs recorded yet)")
-            }
+            sb.appendLine("(No event logs recorded yet)")
         }
         sb.appendLine("======================= END OF LOGS =======================")
         return sb.toString()
@@ -167,45 +215,56 @@ object AppLogManager {
     fun clearLogs() {
         logBuffer.clear()
         val ctx = appContext ?: return
+        flushPendingWrites(2000L)
         try {
-            val crashFile = File(ctx.filesDir, CRASH_FILE_NAME)
-            if (crashFile.exists()) {
-                crashFile.delete()
-            }
-            val logFile = File(ctx.filesDir, EVENT_LOG_FILE_NAME)
-            if (logFile.exists()) {
-                logFile.delete()
+            synchronized(fileIoLock) {
+                val crashFile = File(ctx.filesDir, CRASH_FILE_NAME)
+                if (crashFile.exists()) {
+                    crashFile.delete()
+                }
+                val logFile = File(ctx.filesDir, EVENT_LOG_FILE_NAME)
+                if (logFile.exists()) {
+                    logFile.delete()
+                }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error clearing logs: ${e.message}")
+            writeFailureCount.incrementAndGet()
+            Log.e(TAG, "Error clearing logs: ${e.javaClass.simpleName}")
         }
         log("SYSTEM", "Logs cleared by user")
     }
 
-    private fun appendToFile(entry: String) {
-        val ctx = appContext ?: return
+    private fun appendToFile(ctx: Context, entry: String) {
         try {
-            val logFile = File(ctx.filesDir, EVENT_LOG_FILE_NAME)
-            if (logFile.exists() && logFile.length() > MAX_FILE_SIZE_BYTES) {
-                val content = logFile.readText()
-                val truncated = content.takeLast(50_000)
-                logFile.writeText("... [TRUNCATED OLD LOGS] ...\n$truncated")
+            synchronized(fileIoLock) {
+                val dir = ctx.filesDir ?: return
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                val logFile = File(dir, EVENT_LOG_FILE_NAME)
+                if (logFile.exists() && logFile.length() > MAX_FILE_SIZE_BYTES) {
+                    val content = logFile.readText()
+                    val truncated = content.takeLast(TRUNCATE_KEEP_BYTES)
+                    logFile.writeText("... [TRUNCATED OLD LOGS] ...\n$truncated")
+                }
+                logFile.appendText("$entry\n")
             }
-            logFile.appendText("$entry\n")
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            writeFailureCount.incrementAndGet()
+            Log.e(TAG, "Failed writing app event log: ${e.javaClass.simpleName}")
         }
     }
 
     private fun readEventLogFile(): String {
         val ctx = appContext ?: return ""
-        val logFile = File(ctx.filesDir, EVENT_LOG_FILE_NAME)
-        return if (logFile.exists()) {
-            try {
-                logFile.readText()
-            } catch (e: Exception) {
-                ""
+        return try {
+            synchronized(fileIoLock) {
+                val logFile = File(ctx.filesDir, EVENT_LOG_FILE_NAME)
+                if (logFile.exists()) logFile.readText() else ""
             }
-        } else {
+        } catch (e: Exception) {
+            writeFailureCount.incrementAndGet()
+            Log.e(TAG, "Failed reading app event log: ${e.javaClass.simpleName}")
             ""
         }
     }
@@ -215,13 +274,13 @@ object AppLogManager {
         val versionName = try {
             val pInfo = ctx?.packageManager?.getPackageInfo(ctx.packageName, 0)
             pInfo?.versionName ?: "unknown"
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             "unknown"
         }
         val memoryClass = try {
             val actManager = ctx?.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             "${actManager?.memoryClass ?: "?"} MB"
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             "?"
         }
 

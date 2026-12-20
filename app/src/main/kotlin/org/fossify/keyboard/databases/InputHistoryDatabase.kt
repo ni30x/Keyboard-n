@@ -33,6 +33,7 @@ abstract class InputHistoryDatabase : RoomDatabase() {
     abstract fun chatMessageDraftDao(): ChatMessageDraftDao
 
     companion object {
+        @Volatile
         private var db: InputHistoryDatabase? = null
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -180,8 +181,8 @@ abstract class InputHistoryDatabase : RoomDatabase() {
                             MIGRATION_7_8,
                             MIGRATION_8_9
                         )
+                        .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                         .build()
-                        db!!.openHelper.setWriteAheadLoggingEnabled(true)
                     }
                 }
             }
@@ -189,7 +190,14 @@ abstract class InputHistoryDatabase : RoomDatabase() {
         }
 
         fun destroyInstance() {
-            db = null
+            synchronized(InputHistoryDatabase::class) {
+                val existing = db
+                db = null
+                try {
+                    existing?.close()
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 }

@@ -419,6 +419,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 InputHistoryRecordingEngine.onFinishInput(this, userDismissed = false)
             }
         }
+        org.fossify.keyboard.helpers.CaptureDiagnostics.init(this)
         InputHistoryRecordingEngine.updateImeContextForAccessibility(this, attribute)
         InputHistoryRecordingEngine.onStartInput(
             context = this,
@@ -1233,10 +1234,11 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     }
 
     private fun getImeOptionsActionId(): Int {
-        return if (currentInputEditorInfo.imeOptions and IME_FLAG_NO_ENTER_ACTION != 0) {
+        val info = currentInputEditorInfo ?: return IME_ACTION_NONE
+        return if (info.imeOptions and IME_FLAG_NO_ENTER_ACTION != 0) {
             IME_ACTION_NONE
         } else {
-            currentInputEditorInfo.imeOptions and IME_MASK_ACTION
+            info.imeOptions and IME_MASK_ACTION
         }
     }
 
@@ -1657,6 +1659,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     override fun onDestroy() {
         super.onDestroy()
         shadowDriftHandler.removeCallbacksAndMessages(null)
+        InputHistoryRecordingEngine.onServiceDestroy(this)
         SuggestionEngine.clearRejections()
         cachedInputView?.let { view ->
             val parent = view.parent
