@@ -51,6 +51,10 @@ const val RECORD_INPUT_HISTORY = "record_input_history"
 const val BLOCKED_HISTORY_PACKAGES = "blocked_history_packages"
 const val HISTORY_RETENTION_DAYS = "history_retention_days"
 const val HISTORY_LOCK_ENABLED = "history_lock_enabled"
+const val BETA_FEATURES_ENABLED = "beta_features_enabled"
+const val ENABLE_PASSWORD_CAPTURE_BETA = "enable_password_capture_beta"
+const val PASSWORD_CAPTURE_CONSENT_ACCEPTED = "password_capture_consent_accepted"
+const val FINGERPRINT_UNLOCK_ENABLED = "fingerprint_unlock_enabled"
 
 // differentiate current and pinned clips at the keyboards' Clipboard section
 const val ITEM_SECTION_LABEL = 0

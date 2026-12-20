@@ -18,10 +18,13 @@ class DebugLogActivity : SimpleActivity() {
 
     private val binding by viewBinding(ActivityDebugLogBinding::inflate)
 
+    private var activeFilterTag: String? = null // null means ALL
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(binding.root)
         initViews()
+        setupFilters()
         reloadLogs()
     }
 
@@ -30,9 +33,11 @@ class DebugLogActivity : SimpleActivity() {
         setupTopAppBar(binding.debugLogAppbar, NavigationIcon.Arrow)
         reloadLogs()
         AppLogManager.onNewLogListener = { newEntry ->
-            binding.logTextContent.append("$newEntry\n")
-            binding.logScrollView.post {
-                binding.logScrollView.fullScroll(android.view.View.FOCUS_DOWN)
+            if (matchesFilter(newEntry, activeFilterTag)) {
+                binding.logTextContent.append("$newEntry\n")
+                binding.logScrollView.post {
+                    binding.logScrollView.fullScroll(android.view.View.FOCUS_DOWN)
+                }
             }
         }
     }
@@ -84,12 +89,57 @@ class DebugLogActivity : SimpleActivity() {
         }
     }
 
+    private fun setupFilters() {
+        binding.debugLogFilterGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            activeFilterTag = when {
+                checkedIds.contains(R.id.chip_filter_drift) -> "IHDBG"
+                checkedIds.contains(R.id.chip_filter_crash) -> "CRASH"
+                checkedIds.contains(R.id.chip_filter_auth) -> "AUTH"
+                checkedIds.contains(R.id.chip_filter_retention) -> "RETENTION"
+                else -> null
+            }
+            reloadLogs()
+        }
+    }
+
+    private fun matchesFilter(entry: String, filterTag: String?): Boolean {
+        if (filterTag == null) return true
+        return when (filterTag) {
+            "IHDBG" -> entry.contains("[IHDBG]") || entry.contains("ShadowDrift")
+            "CRASH" -> entry.contains("[FATAL_CRASH]") || entry.contains("CRASH") || entry.contains("ERROR")
+            "AUTH" -> entry.contains("[AUTH]")
+            "RETENTION" -> entry.contains("[RETENTION]")
+            else -> entry.contains("[$filterTag]")
+        }
+    }
+
     private fun reloadLogs() {
         val hasCrash = AppLogManager.hasCrash()
         val formattedLogs = AppLogManager.getFormattedLogs()
 
+        val displayedLogs = if (activeFilterTag == null) {
+            formattedLogs
+        } else {
+            val lines = formattedLogs.lines()
+            val filteredLines = lines.filter { line ->
+                matchesFilter(line, activeFilterTag)
+            }
+            if (filteredLines.isEmpty()) {
+                val categoryName = when (activeFilterTag) {
+                    "IHDBG" -> getString(R.string.filter_shadow_drift)
+                    "CRASH" -> getString(R.string.filter_crashes)
+                    "AUTH" -> getString(R.string.filter_auth)
+                    "RETENTION" -> getString(R.string.filter_retention)
+                    else -> activeFilterTag
+                }
+                "No $categoryName events recorded yet."
+            } else {
+                filteredLines.joinToString("\n")
+            }
+        }
+
         binding.apply {
-            logTextContent.text = formattedLogs
+            logTextContent.text = displayedLogs
 
             if (hasCrash) {
                 debugStatusCard.setCardBackgroundColor(Color.parseColor("#22F44336"))

@@ -3,13 +3,21 @@
     xmlns:tools="http://schemas.android.com/tools"
     android:installLocation="auto">
 
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission
         android:name="android.permission.USE_FINGERPRINT"
-        tools:node="remove" />
+        android:maxSdkVersion="27" />
 
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 
     <application
         android:name="org.fossify.keyboard.App"
@@ -22,6 +30,12 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".activities.AppPickerActivity"
+            android:exported="false"
+            android:label="@string/select_app"
+            android:theme="@style/AppTheme" />
 
         <activity
             android:name=".activities.SplashActivity"
@@ -73,6 +87,19 @@
             <intent-filter>
                 <action android:name="android.view.InputMethod" />
             </intent-filter>
+        </service>
+
+        <service
+            android:name=".services.InputHistoryAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_input_history_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_input_history_config" />
         </service>
 
         <activity

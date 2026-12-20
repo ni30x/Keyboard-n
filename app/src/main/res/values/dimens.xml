@@ -6,18 +6,20 @@
     <dimen name="toolbar_icon_height">24dp</dimen>
 
     <dimen name="keyboard_top_padding">10dp</dimen>
-    <dimen name="key_height">47dp</dimen>
-    <dimen name="row_gap">12dp</dimen>
+    <dimen name="key_height">47.7dp</dimen>
+    <dimen name="bottom_key_height">48.3dp</dimen>
+    <dimen name="row_gap">11.3dp</dimen>
     <dimen name="row_pitch">59dp</dimen>
-    <dimen name="gap_below_row4">12dp</dimen>
+    <dimen name="gap_below_row4">10.7dp</dimen>
     <dimen name="keyboard_view_height">246dp</dimen>
     <dimen name="bottom_strip_height">0dp</dimen>
     <dimen name="keyboard_total_height">338dp</dimen>
 
-    <dimen name="key_inset_horizontal">3dp</dimen>
-    <dimen name="key_gap_horizontal">6dp</dimen>
+    <dimen name="keyboard_side_padding">4.5dp</dimen>
+    <dimen name="key_inset_horizontal">2.7dp</dimen>
+    <dimen name="key_gap_horizontal">5.4dp</dimen>
     <dimen name="key_corner_radius">8dp</dimen>
-    <dimen name="key_pill_corner_radius">23.5dp</dimen>
+    <dimen name="key_pill_corner_radius">24.15dp</dimen>
     <dimen name="key_vertical_margin">0dp</dimen>
     <dimen name="key_horizontal_margin">0dp</dimen>
 
@@ -26,8 +28,8 @@
     <dimen name="bottom_nav_touch_target_width">48dp</dimen>
 
     <dimen name="popup_max_move_distance">60dp</dimen>
-    <dimen name="top_small_number_margin_width">6dp</dimen>
-    <dimen name="top_small_number_margin_height">4dp</dimen>
+    <dimen name="top_small_number_margin_width">5dp</dimen>
+    <dimen name="top_small_number_margin_height">3.5dp</dimen>
     <dimen name="clip_drag_icon_height">40dp</dimen>
     <dimen name="vertical_correction">-10dp</dimen>
     <dimen name="clip_pin_size">28dp</dimen>
@@ -36,8 +38,8 @@
     <dimen name="emoji_palette_btn_size">42dp</dimen>
     <dimen name="suggestion_max_width">200dp</dimen>
 
-    <dimen name="keyboard_text_size">22sp</dimen>
-    <dimen name="preview_text_size">26sp</dimen>
+    <dimen name="keyboard_text_size">27.2sp</dimen>
+    <dimen name="preview_text_size">30sp</dimen>
     <dimen name="label_text_size">16sp</dimen>      <!-- text size used at keys with longer labels, like "123" -->
     <dimen name="small_text_size">11sp</dimen>
     <dimen name="emoji_text_size">30sp</dimen>

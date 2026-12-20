@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.SoundPool
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -44,7 +45,14 @@ class FeedbackManager(private val context: Context) {
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     }
 
+    private val hasVibrator: Boolean = vibrator?.hasVibrator() == true
     private val hasAmplitudeControl: Boolean = vibrator?.hasAmplitudeControl() == true
+
+    private var cachedSystemHapticEnabled: Boolean = true
+    private var cachedSystemSoundEnabled: Boolean = true
+    private var cachedRingerMode: Int = AudioManager.RINGER_MODE_NORMAL
+    private var cachedSystemVolumeRatio: Float = 0.5f
+    private var lastSystemStateRefreshMs: Long = 0L
 
     private var soundPool: SoundPool? = null
     private var soundStandardId: Int = 0
@@ -53,7 +61,45 @@ class FeedbackManager(private val context: Context) {
     private var soundReturnId: Int = 0
 
     init {
+        refreshSystemStateIfNeeded(force = true)
         initSoundPool()
+    }
+
+    fun refreshSystemState() {
+        refreshSystemStateIfNeeded(force = true)
+    }
+
+    private fun refreshSystemStateIfNeeded(force: Boolean = false) {
+        val now = SystemClock.uptimeMillis()
+        if (!force && lastSystemStateRefreshMs != 0L && now - lastSystemStateRefreshMs < 1500L) {
+            return
+        }
+        lastSystemStateRefreshMs = now
+        cachedSystemHapticEnabled = try {
+            Settings.System.getInt(
+                context.contentResolver,
+                Settings.System.HAPTIC_FEEDBACK_ENABLED,
+                1
+            ) != 0
+        } catch (e: Exception) {
+            true
+        }
+        cachedSystemSoundEnabled = try {
+            Settings.System.getInt(
+                context.contentResolver,
+                Settings.System.SOUND_EFFECTS_ENABLED,
+                1
+            ) != 0
+        } catch (e: Exception) {
+            true
+        }
+        try {
+            cachedRingerMode = audioManager.ringerMode
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM).toFloat()
+            val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM).toFloat()
+            cachedSystemVolumeRatio = if (maxVol > 0f) currentVol / maxVol else 0.5f
+        } catch (ignored: Exception) {
+        }
     }
 
     private fun initSoundPool() {
@@ -194,10 +240,11 @@ class FeedbackManager(private val context: Context) {
      */
     fun performHaptic(view: View) {
         if (!settingsCache.vibrateOnKeypress) return
-        if (!isSystemHapticFeedbackEnabled()) return
+        refreshSystemStateIfNeeded()
+        if (!cachedSystemHapticEnabled) return
 
         val vib = vibrator ?: return
-        if (!vib.hasVibrator()) return
+        if (!hasVibrator) return
 
         if (hasAmplitudeControl && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             // Precise custom amplitude haptic feedback (1..255)
@@ -236,18 +283,14 @@ class FeedbackManager(private val context: Context) {
         val soundMode = settingsCache.soundOnKeypress
         if (soundMode == SOUND_NONE) return
 
+        refreshSystemStateIfNeeded()
         if (soundMode == SOUND_SYSTEM) {
             // Respect ringer mode and system sound effects toggle
-            if (audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL) return
-            if (!isSystemSoundEffectsEnabled()) return
+            if (cachedRingerMode != AudioManager.RINGER_MODE_NORMAL) return
+            if (!cachedSystemSoundEnabled) return
         }
 
-        // Compute volume: system volume ratio * user-configured in-app sound volume
-        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM).toFloat()
-        val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM).toFloat()
-        val systemRatio = if (maxVol > 0f) currentVol / maxVol else 0.5f
-
-        val effectiveVolume = (systemRatio * settingsCache.soundVolume).coerceIn(0f, 1f)
+        val effectiveVolume = (cachedSystemVolumeRatio * settingsCache.soundVolume).coerceIn(0f, 1f)
         if (effectiveVolume <= 0.001f) return
 
         val sampleId = when (keyCode) {

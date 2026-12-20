@@ -28,6 +28,19 @@ object InputHistoryRecordingEngine {
     const val STATUS_CLEARED_UNKNOWN = "CLEARED_UNKNOWN"
     const val STATUS_RECOVERED = "RECOVERED"
     const val STATUS_DRAFT = "DRAFT"
+    const val STATUS_SEND_FAILED_SUSPECTED = "SEND_FAILED_SUSPECTED"
+    const val STATUS_SUBMITTED_QUERY = "SUBMITTED_QUERY"
+    const val STATUS_RETRY_SUSPECTED = "RETRY_SUSPECTED"
+
+    const val RECORD_KIND_VERSION = "VERSION"
+    const val RECORD_KIND_SNAPSHOT = "SNAPSHOT"
+    const val RECORD_KIND_CHECKPOINT = "CHECKPOINT"
+    const val RECORD_KIND_TERMINAL = "TERMINAL"
+    const val RECORD_KIND_LEGACY = "LEGACY"
+
+    fun normalizeForCompare(text: String): String {
+        return java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFC)
+    }
 
     val processStartTime: Long = System.currentTimeMillis()
     val engineLock = Any()
@@ -54,6 +67,48 @@ object InputHistoryRecordingEngine {
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    var currentLifecycleId: String = "legacy"
+        private set
+
+    @Volatile
+    var lastVersionAt: Long = 0L
+        private set
+
+    @Volatile
+    var lastVersionText: String = ""
+        private set
+
+    @Volatile
+    var currentCheckpointRowId: Long = 0L
+        private set
+
+    @Volatile
+    var lastTerminalNormalizedText: String? = null
+        private set
+
+    val lastTerminalText: String?
+        get() = lastTerminalNormalizedText
+
+    @Volatile
+    var lastTerminalRowId: Long? = null
+        private set
+
+    @Volatile
+    var lastTerminalTimestamp: Long = 0L
+        private set
+
+    val lastTerminalAt: Long
+        get() = lastTerminalTimestamp
+
+    var snapshotGracePeriodMs: Long = 2000L
+    private var pendingSnapshotJob: Job? = null
+    private var pendingVersionDebounceJob: Job? = null
+
+    var onVersionCommittedForTest: ((session: InputHistorySession) -> Unit)? = null
+    var onSnapshotCommittedForTest: ((session: InputHistorySession) -> Unit)? = null
+    val testCommittedSessions = ArrayList<InputHistorySession>()
 
     @Volatile
     var isRecordingActive: Boolean = false
@@ -113,6 +168,89 @@ object InputHistoryRecordingEngine {
     @Volatile
     private var persistedDeletionsCount: Int = 0
 
+    @Volatile
+    private var needsDeletionResync: Boolean = false
+
+    @Volatile
+    var isAccessibilityServiceConnected: Boolean = false
+        private set
+
+    @Volatile
+    private var isAccessibilitySessionActive: Boolean = false
+
+    @Volatile
+    var accessibilityConfirmedForSession: Boolean = false
+        private set
+
+    @Volatile
+    var currentAccessibilityFieldKey: String? = null
+        internal set
+
+    @Volatile
+    var isAccessibilityFieldUnexposed: Boolean = false
+        internal set
+
+    @Volatile
+    var isCurrentTextUncertain: Boolean = false
+        internal set
+
+    @Volatile
+    var currentCaptureConfidence: Float = 1.0f
+        internal set
+
+    @Volatile
+    var lastObservedAccessibilityText: String? = null
+        private set
+
+    @Volatile
+    var currentFieldContext: CaptureDiagnostics.FieldContext? = null
+        private set
+
+    @Volatile
+    var currentRecipientContext: RecipientContext = RecipientContext.UNKNOWN
+        private set
+
+    @Volatile
+    private var currentImeMetadata: ImeFieldMetadata? = null
+
+    @Volatile
+    private var currentWindowId: Int = -1
+
+    @Volatile
+    private var activeImeFieldKey: String? = null
+
+    @Volatile
+    private var activeImeInputPackage: String? = null
+
+    @Volatile
+    private var lastImeStartInputAtMs: Long = 0L
+
+    @Volatile
+    private var lastAccessibilityStartAtMs: Long = 0L
+
+    @Volatile
+    private var accessibilityTextConfirmedInSession: Boolean = false
+
+    @Volatile
+    private var hadFullSelectionBeforeClear: Boolean = false
+
+    @Volatile
+    var isIncognitoImeActive: Boolean = false
+        private set
+
+    sealed class PendingImeEdit {
+        data class Insert(val text: String, val timestamp: Long) : PendingImeEdit()
+        data class Backspace(val timestamp: Long) : PendingImeEdit()
+        data class WordDelete(val count: Int, val timestamp: Long) : PendingImeEdit()
+        data class ReplaceBefore(val deleteCount: Int, val newText: String, val timestamp: Long) : PendingImeEdit()
+        data class SelectionReplace(val deletedLength: Int, val newText: String, val timestamp: Long) : PendingImeEdit()
+        data class ExternalInsert(val text: String, val timestamp: Long) : PendingImeEdit()
+    }
+
+    private val pendingSuppressedImeEdits = ArrayList<PendingImeEdit>()
+    private var pendingImeWatchdogJob: Job? = null
+    var imeWatchdogDelayMs: Long = 350L
+
     private var lastCheckpointKeystrokeCount: Int = 0
     private var lastCheckpointTimestamp: Long = 0L
     const val CHECKPOINT_INTERVAL_MS = 5000L
@@ -130,12 +268,476 @@ object InputHistoryRecordingEngine {
     var cursorPosition: Int = 0
         private set
 
+    val recentPackageRing = RecentPackageRing(5)
+
+    @Volatile
+    var currentInputBinding: android.view.inputmethod.InputBinding? = null
+
+    @Volatile
+    var currentUserId: Int? = null
+        private set
+
+    @Volatile
+    var currentAttributionConfidence: Float = 1.0f
+        private set
+
+    @Volatile
+    var currentAttributionEvidence: String? = null
+        private set
+
+    @Volatile
+    var currentFieldFingerprint: String = "legacy"
+        private set
+
+    @Volatile
+    var isCurrentSessionPassword: Boolean = false
+        private set
+
+    @Volatile
+    var currentVaultEntryId: String? = null
+        private set
+
     @Volatile
     private var sessionFieldKey: String = ""
 
     @Volatile
     var isSessionPaused: Boolean = false
         private set
+
+    @Volatile
+    var lastClosedSessionKey: String = ""
+        private set
+
+    @Volatile
+    var lastClosedSessionRowId: Long = 0L
+        private set
+
+    @Volatile
+    var lastClosedSessionTimestamp: Long = 0L
+        private set
+
+    @Volatile
+    var lastClosedSessionFinalText: String = ""
+        private set
+
+    @Volatile
+    var lastClosedSessionLifecycleId: String = ""
+        private set
+
+    @Volatile
+    var mergedFromSessionId: Long = 0L
+        private set
+
+    @Volatile
+    var mergedPrefixText: String = ""
+        private set
+
+    data class FieldLifecycleEntry(
+        val lifecycleId: String,
+        val rowId: Long,
+        val startTimestamp: Long,
+        val lastText: String,
+        val status: String,
+        val updatedAt: Long,
+        val isPasswordEntry: Boolean = false,
+        val vaultEntryId: String? = null
+    )
+
+    private const val MAX_FIELD_LIFECYCLE_CACHE = 200
+    private val fieldLifecycleCache = object : LinkedHashMap<String, FieldLifecycleEntry>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FieldLifecycleEntry>?): Boolean {
+            return size > MAX_FIELD_LIFECYCLE_CACHE
+        }
+    }
+    private val lifecycleAliasMap = HashMap<String, String>()
+    private val serialDbExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "IH-SerialDbWriter").apply { isDaemon = true }
+    }
+    @Volatile
+    private var activeSessionToken: Long = 0L
+    private var hasCompactedOnStartup: Boolean = false
+
+    private fun enqueueDbTask(block: () -> Unit) {
+        if (ioDispatcher === Dispatchers.IO) {
+            serialDbExecutor.execute {
+                try {
+                    block()
+                } catch (e: Exception) {
+                    if (BuildConfig.DEBUG) {
+                        Log.e("IHDBG", "Serial DB writer error: ${e.message}", e)
+                    }
+                }
+            }
+        } else {
+            scope.launch(ioDispatcher) {
+                try {
+                    block()
+                } catch (e: Exception) {
+                    if (BuildConfig.DEBUG) {
+                        Log.e("IHDBG", "Async DB writer error: ${e.message}", e)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveCanonicalLifecycleIdLocked(lifecycleId: String): String {
+        var resolved = lifecycleId
+        val visited = HashSet<String>()
+        while (lifecycleAliasMap.containsKey(resolved) && visited.add(resolved)) {
+            resolved = lifecycleAliasMap[resolved] ?: resolved
+        }
+        return resolved
+    }
+
+    private fun recordFieldLifecycleCacheLocked(
+        key: String,
+        lifecycleId: String,
+        rowId: Long,
+        startTimestamp: Long,
+        lastText: String,
+        status: String,
+        updatedAt: Long,
+        isPasswordEntry: Boolean = false,
+        vaultEntryId: String? = null
+    ) {
+        if (key.isEmpty() || lifecycleId == "legacy" || lifecycleId.isEmpty()) return
+        val existing = fieldLifecycleCache[key]
+        val effectiveRowId = if (rowId != 0L) rowId else (if (existing?.lifecycleId == lifecycleId) existing.rowId else 0L)
+        val effectiveStart = if (existing?.lifecycleId == lifecycleId && existing.startTimestamp > 0L) {
+            minOf(existing.startTimestamp, startTimestamp)
+        } else {
+            startTimestamp
+        }
+        val storedText = if (isPasswordEntry && lastText.isNotEmpty()) {
+            HistorySecurityManager.MASKED_PASSWORD_PLACEHOLDER
+        } else {
+            lastText
+        }
+        fieldLifecycleCache[key] = FieldLifecycleEntry(
+            lifecycleId = lifecycleId,
+            rowId = effectiveRowId,
+            startTimestamp = effectiveStart,
+            lastText = storedText,
+            status = status,
+            updatedAt = updatedAt,
+            isPasswordEntry = isPasswordEntry,
+            vaultEntryId = vaultEntryId ?: existing?.vaultEntryId
+        )
+    }
+
+    internal fun isDraftOrEditableLifecycleMatch(
+        candidateStatus: String,
+        candidateText: String,
+        initialFieldText: String?
+    ): Boolean {
+        if (initialFieldText.isNullOrEmpty()) return false
+        val terminalCompletedStatuses = setOf(STATUS_SENT, STATUS_DISCARDED, STATUS_SUBMITTED_QUERY)
+        if (candidateStatus !in terminalCompletedStatuses) {
+            return true
+        }
+        if (candidateText.isEmpty()) return false
+        val normInit = normalizeForCompare(initialFieldText)
+        val normCand = normalizeForCompare(candidateText)
+        if (normInit == normCand) return true
+        if (normInit.length >= 4 && normCand.length >= 4) {
+            val prefixInit = normInit.take(6)
+            val prefixCand = normCand.take(6)
+            if (normInit.contains(prefixCand) || normCand.contains(prefixInit)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun getFieldLifecycleCacheSizeForTest(): Int = synchronized(engineLock) { fieldLifecycleCache.size }
+
+    internal fun seedFieldLifecycleCacheForTest(
+        userId: Int?,
+        packageName: String,
+        fieldFingerprint: String,
+        entry: FieldLifecycleEntry
+    ) {
+        synchronized(engineLock) {
+            val key = "($userId,$packageName,$fieldFingerprint)"
+            fieldLifecycleCache[key] = entry
+        }
+    }
+
+    fun compactExistingLifecycleDuplicates(context: Context) {
+        if (isTestMode) return
+        val appContext = context.applicationContext
+        enqueueDbTask {
+            val db = InputHistoryDatabase.getInstance(appContext)
+            compactAllDuplicateLifecyclesInDb(db)
+        }
+    }
+
+    private fun compactAllDuplicateLifecyclesInDb(db: InputHistoryDatabase) {
+        db.runInTransaction {
+            val dao = db.inputHistoryDao()
+            val delDao = db.deletionEventDao()
+            val corrDao = db.attributionCorrectionDao()
+            val dupLifecycles = dao.getLifecycleIdsWithDuplicates()
+            for (lid in dupLifecycles) {
+                val rows = dao.getSessionsByLifecycleId(lid)
+                if (rows.size > 1) {
+                    val canonical = rows.first()
+                    val redundants = rows.drop(1)
+                    val redundantIds = redundants.map { it.id }
+                    delDao.reparentDeletions(redundantIds, canonical.id)
+                    corrDao.reparentCorrections(redundantIds, canonical.id)
+                    val earliestStart = rows.minOf { it.start_timestamp }
+                    val correctedRow = rows.firstOrNull { it.corrected_at != null }
+                    val merged = canonical.copy(
+                        start_timestamp = minOf(canonical.start_timestamp, earliestStart),
+                        effective_user_id = canonical.effective_user_id ?: correctedRow?.effective_user_id,
+                        effective_package_name = canonical.effective_package_name ?: correctedRow?.effective_package_name,
+                        corrected_at = canonical.corrected_at ?: correctedRow?.corrected_at
+                    )
+                    if (merged != canonical) {
+                        dao.updateSession(merged)
+                    }
+                    dao.deleteByIds(redundantIds)
+                }
+            }
+        }
+    }
+
+    fun updateActiveAttributionPackage(newPackageName: String) {
+        synchronized(engineLock) {
+            currentPackage = newPackageName
+        }
+    }
+
+    @Volatile
+    var testSpy: RecordingEngineTestSpy? = null
+
+    @Volatile
+    private var lastAuditPath: String = ""
+
+    @Volatile
+    private var lastAuditTextDelta: String = ""
+
+    @Volatile
+    private var lastAuditShadowText: String = ""
+
+    @Volatile
+    private var lastAuditSessionKey: String = ""
+
+    fun recordAuditEvent(path: String, textDelta: String) {
+        if (isCurrentSessionPassword) return
+        val shadow = getLiveShadowText()
+        val key = sessionFieldKey
+        lastAuditPath = path
+        lastAuditTextDelta = textDelta
+        lastAuditShadowText = shadow
+        lastAuditSessionKey = key
+
+        testSpy?.onEventRecorded(path, textDelta, shadow, key)
+
+        if (BuildConfig.DEBUG) {
+            Log.d("AuditEngine", auditLastEvent())
+        }
+    }
+
+    fun auditLastEvent(): String {
+        return "$lastAuditPath | delta='$lastAuditTextDelta' | shadow='$lastAuditShadowText' | key=$lastAuditSessionKey"
+    }
+
+    data class DriftRecord(
+        val expected: String,
+        val actual: String,
+        val sessionKey: String,
+        val actionTaken: String,
+        val timestamp: Long = System.currentTimeMillis()
+    )
+
+    val driftHistory: MutableList<DriftRecord> = java.util.Collections.synchronizedList(ArrayList<DriftRecord>())
+
+    fun getWorkingBufferLength(): Int {
+        synchronized(engineLock) {
+            return workingBuffer?.length ?: 0
+        }
+    }
+
+    fun onShadowDrift(actual: CharSequence, expected: String, context: Context? = null) {
+        synchronized(engineLock) {
+            if (!isRecordingActive) return
+
+            val actualStr = actual.toString()
+            val key = sessionFieldKey
+            val now = System.currentTimeMillis()
+            if (BuildConfig.DEBUG && !isCurrentSessionPassword) {
+                Log.d("ShadowDrift", "expected=$expected actual=$actualStr sessionKey=$key")
+            }
+
+            var actionTaken = "reconcile"
+
+            if (actualStr.isEmpty() && expected.isNotEmpty()) {
+                // Host field was cleared externally (e.g. WhatsApp "Clear chat" or select-all cut)
+                actionTaken = "checkpoint_and_restart"
+                if (context != null) {
+                    saveCheckpoint(context, STATUS_DRAFT)
+                }
+                workingBuffer?.clear()
+                liveCharIndices.clear()
+                pendingDeletions.clear()
+                persistedDeletionsCount = 0
+                needsDeletionResync = false
+                charCounter = 0
+                cursorPosition = 0
+                currentSessionRowId = 0L
+                currentCheckpointRowId = 0L
+                lastVersionText = ""
+                lastVersionAt = now
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                        eventType = "shadow_drift_external_clear",
+                        sessionId = currentLifecycleId,
+                        timestamp = now,
+                        reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.PRESERVED_PREVIOUS_STATE,
+                        failureCategory = CaptureDiagnostics.FailureCategory.NONE,
+                        captureConfidence = currentCaptureConfidence
+                    )
+                )
+            } else if (actualStr.startsWith(expected) && expected.isNotEmpty()) {
+                // Clean append / paste at end
+                actionTaken = "reconcile"
+                val added = actualStr.substring(expected.length)
+                val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
+                val insertStart = buf.length
+                buf.append(added)
+                for (i in 0 until added.length) {
+                    liveCharIndices.add(insertStart + i)
+                }
+                charCounter = liveCharIndices.size
+                cursorPosition = buf.length
+                checkAndCommitVersion(context, true)
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                        eventType = "shadow_drift_append",
+                        sessionId = currentLifecycleId,
+                        timestamp = now,
+                        reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.RECONCILED_APPEND,
+                        captureConfidence = currentCaptureConfidence
+                    )
+                )
+            } else if (expected.isEmpty() && actualStr.isNotEmpty()) {
+                // External paste into empty field
+                actionTaken = "reconcile"
+                val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
+                val insertStart = buf.length
+                buf.append(actualStr)
+                for (i in 0 until actualStr.length) {
+                    liveCharIndices.add(insertStart + i)
+                }
+                charCounter = liveCharIndices.size
+                cursorPosition = buf.length
+                checkAndCommitVersion(context, true)
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                        eventType = "shadow_drift_empty_to_text",
+                        sessionId = currentLifecycleId,
+                        timestamp = now,
+                        reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.RECONCILED_APPEND,
+                        captureConfidence = currentCaptureConfidence
+                    )
+                )
+            } else if (actualStr.contains(expected) && expected.isNotEmpty()) {
+                // Actual contains expected: try contiguous middle/prefix insertion without wiping deletions
+                actionTaken = "reconcile"
+                val matchIdx = actualStr.indexOf(expected)
+                val prefixAdded = actualStr.substring(0, matchIdx)
+                val suffixAdded = actualStr.substring(matchIdx + expected.length)
+                val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
+
+                if (prefixAdded.isNotEmpty()) {
+                    val insertPos = mapLiveIndexToBufferIndexLocked(0)
+                    buf.insert(insertPos, prefixAdded)
+                    for (i in 0 until liveCharIndices.size) {
+                        if (liveCharIndices[i] >= insertPos) {
+                            liveCharIndices[i] += prefixAdded.length
+                        }
+                    }
+                    shiftDeletionsForInsertLocked(insertPos, prefixAdded.length)
+                    for (i in 0 until prefixAdded.length) {
+                        liveCharIndices.add(i, insertPos + i)
+                    }
+                }
+                if (suffixAdded.isNotEmpty()) {
+                    val insertStart = buf.length
+                    buf.append(suffixAdded)
+                    for (i in 0 until suffixAdded.length) {
+                        liveCharIndices.add(insertStart + i)
+                    }
+                }
+                charCounter = liveCharIndices.size
+                cursorPosition = buf.length
+                checkAndCommitVersion(context, true)
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                        eventType = "shadow_drift_contains_reconcile",
+                        sessionId = currentLifecycleId,
+                        timestamp = now,
+                        reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.RECONCILED_EDIT,
+                        captureConfidence = currentCaptureConfidence
+                    )
+                )
+            } else {
+                // Ambiguous diff: preserve previous reliable checkpoint, mark uncertainty, and reconcile cleanly
+                actionTaken = "checkpoint_and_restart"
+                if (context != null) {
+                    saveCheckpoint(context, STATUS_DRAFT)
+                }
+                workingBuffer?.clear()
+                val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
+                buf.append(actualStr)
+                liveCharIndices.clear()
+                for (i in 0 until actualStr.length) {
+                    liveCharIndices.add(i)
+                }
+                charCounter = actualStr.length
+                cursorPosition = buf.length
+                pendingDeletions.clear()
+                persistedDeletionsCount = 0
+                needsDeletionResync = false
+                currentSessionRowId = 0L
+                currentCheckpointRowId = 0L
+                lastVersionText = actualStr
+                lastVersionAt = now
+                isCurrentTextUncertain = true
+                currentCaptureConfidence = minOf(currentCaptureConfidence, 0.65f)
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                        eventType = "shadow_drift_ambiguous",
+                        sessionId = currentLifecycleId,
+                        timestamp = now,
+                        reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.RESET_AMBIGUOUS_DRIFT,
+                        failureCategory = CaptureDiagnostics.FailureCategory.RECONCILIATION_FAILURE,
+                        captureConfidence = currentCaptureConfidence
+                    )
+                )
+            }
+
+            if (!isCurrentSessionPassword) {
+                val record = DriftRecord(expected, actualStr, key, actionTaken)
+                synchronized(driftHistory) {
+                    if (driftHistory.size >= 20) {
+                        driftHistory.removeAt(0)
+                    }
+                    driftHistory.add(record)
+                }
+
+                AppLogManager.log("IHDBG", "ShadowDrift: key='$key' action='$actionTaken' expectedLen=${expected.length} actualLen=${actualStr.length}")
+            }
+        }
+    }
 
     fun isPasswordInputType(inputType: Int): Boolean {
         val inputClass = inputType and InputType.TYPE_MASK_CLASS
@@ -234,115 +836,1472 @@ object InputHistoryRecordingEngine {
      * Inspects EditorInfo on onStartInput().
      * Captures initial text snapshot (3.3.a).
      * Handles Session Identity & Resume across keyboard hide/reshow in same field (3.4.c / Round 2 item 3).
+     * Resolves attribution and field fingerprint composite key (userId, packageName, fieldFingerprint).
      */
-    fun onStartInput(context: Context, attribute: EditorInfo?, initialFieldText: String? = null) {
-        val inputType = attribute?.inputType ?: InputType.TYPE_NULL
-        val newPackage = attribute?.packageName ?: "unknown"
+    fun onStartInput(
+        context: Context,
+        attribute: EditorInfo?,
+        initialFieldText: String? = null,
+        initialCursorPos: Int? = null,
+        isCoordinatedAccessibility: Boolean = false
+    ) {
         val now = System.currentTimeMillis()
-        val newFieldKey = "$newPackage:${attribute?.fieldId ?: 0}:$inputType:${attribute?.imeOptions ?: 0}"
+        val ownPkg = try { context.packageName } catch (e: Exception) { "" }
 
-        // Background task on keyboard start: mark old unfinished drafts as RECOVERED (Sub-phase 3.5 / Round 2 item 7)
-        // and purge records older than retention period (Sub-phase 3.6 item 4)
+        // 1. Resolve Attribution FIRST (includes sensitive-field & beta password-capture check)
+        val allowPasswordCapture = PasswordCaptureService.canCapturePasswords(context)
+        val attribution = AttributionResolver.resolveAttribution(
+            attribute = attribute,
+            binding = currentInputBinding,
+            recentRing = recentPackageRing,
+            contextPackageName = ownPkg,
+            allowPasswordCapture = allowPasswordCapture
+        )
+
+        val uidLog = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            currentInputBinding?.uid
+        } else null
+        Log.d("AttrResolver", "pkg=${attribution.packageName} uid=$uidLog conf=${attribution.confidence} evidence=${attribution.evidence}")
+
+        val isIncognitoFlag = attribute != null && ((attribute.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0)
+        synchronized(engineLock) {
+            isIncognitoImeActive = isIncognitoFlag
+        }
+
+        // If sensitive field or skip requested: do NOT create a session at all
+        if (attribution.skip) {
+            IhDebug.log("onStartInput_sensitive_skipped", now, pkg = attribution.packageName)
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "start_input_sensitive_skipped",
+                    sessionId = currentLifecycleId,
+                    timestamp = now,
+                    failureCategory = CaptureDiagnostics.FailureCategory.SENSITIVE_FIELD_EXCLUSION,
+                    captureConfidence = 0f,
+                    detail = "pkg=${attribution.packageName}"
+                )
+            )
+            stopRecording()
+            return
+        }
+
+        // Record real package to RecentPackageRing if not a system host/unknown
+        if (attribute?.packageName != null && attribute.packageName !in setOf("com.android.systemui", "android", ownPkg)) {
+            recentPackageRing.recordPackage(attribute.packageName, now)
+        }
+
+        val resolvedPkg = attribution.packageName
+        val resolvedUserId = attribution.userId
+        val resolvedFingerprint = AttributionResolver.fieldFingerprint(attribute)
+        val newSessionCompositeKey = "($resolvedUserId,$resolvedPkg,$resolvedFingerprint)"
+
+        // Background task on keyboard start: mark old unfinished drafts as RECOVERED (Sub-phase 3.5 / Round 2 item 7),
+        // compact any duplicate lifecycle rows once on startup, and purge records older than retention period
         if (!isTestMode) {
             val appContext = context.applicationContext
-            val activeId = currentSessionRowId
-            scope.launch(ioDispatcher) {
-                try {
-                    val db = InputHistoryDatabase.getInstance(appContext)
-                    db.inputHistoryDao().markOldDraftsAsRecovered(activeId, processStartTime)
-                    val config = Config.newInstance(appContext)
-                    val retentionDays = config.historyRetentionDays
-                    if (retentionDays > 0) {
-                        val cutoff = now - (retentionDays.toLong() * 86_400_000L)
-                        db.inputHistoryDao().deleteOlderThan(cutoff)
-                    }
-                } catch (e: Exception) {
-                    if (BuildConfig.DEBUG) {
-                        Log.e("IHDBG", "Error in onStartInput background tasks: ${e.message}")
+            val activeId = synchronized(engineLock) { currentSessionRowId }
+            val shouldCompact = !hasCompactedOnStartup
+            hasCompactedOnStartup = true
+            enqueueDbTask {
+                val db = InputHistoryDatabase.getInstance(appContext)
+                if (shouldCompact) {
+                    compactAllDuplicateLifecyclesInDb(db)
+                }
+                db.inputHistoryDao().markOldDraftsAsRecovered(activeId, processStartTime)
+                val config = Config.newInstance(appContext)
+                val retentionDays = config.historyRetentionDays
+                if (retentionDays > 0 && config.isRetentionAcknowledged(retentionDays)) {
+                    val cutoff = now - (retentionDays.toLong() * 86_400_000L)
+                    val deletedCount = db.inputHistoryDao().deleteOlderThan(cutoff)
+                    if (deletedCount > 0) {
+                        AppLogManager.log("RETENTION", "Deleted $deletedCount rows older than $retentionDays days (cutoff=$cutoff)")
                     }
                 }
             }
         }
 
-        IhDebug.log(
-            event = "onStartInput",
-            sessionId = now,
-            charCounter = charCounter,
-            bufferLen = workingBuffer?.length ?: 0,
-            liveIndicesSize = liveCharIndices.size,
-            deletionsSize = pendingDeletions.size,
-            pkg = newPackage,
-            extra = "isRecordingActive=$isRecordingActive currentPkg=$currentPackage paused=$isSessionPaused"
-        )
-
-        // 3.4.c / Round 2 item 3 Session Resume:
-        // When a PAUSED session meets a returning keyboard in same field key, do NOT resume on key match alone.
-        // Read real field text and compare it with LIVE shadow text. If empty or differs, finalize old session as LEFT_FIELD.
-        if (isSessionPaused && isRecordingActive && newFieldKey == sessionFieldKey && currentPackage == newPackage && charCounter > 0) {
-            val liveShadow = getLiveShadowText()
-            val fieldMatches = !initialFieldText.isNullOrEmpty() && initialFieldText == liveShadow
-            if (fieldMatches) {
-                isSessionPaused = false
-                liveState = LiveState.ACTIVE
-                IhDebug.log("onStartInput_resumed_session", now, pkg = newPackage)
-                return
-            } else {
-                closeSession(context, STATUS_LEFT_FIELD)
+        val isIncognito = attribute != null && ((attribute.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0)
+        if (isIncognito) {
+            IhDebug.log("onStartInput_incognito_skipped", now, pkg = resolvedPkg)
+            synchronized(engineLock) {
+                isIncognitoImeActive = true
             }
-        } else if (isSessionPaused && charCounter > 0) {
-            // Field or app changed while paused: finalize previous session as LEFT_FIELD
-            closeSession(context, STATUS_LEFT_FIELD)
+            stopRecording()
+            return
         }
 
-        // 1. Detect foreground app changes while an active session exists
-        val isAppSwitch = isRecordingActive && currentPackage.isNotEmpty() && currentPackage != "unknown" && newPackage != currentPackage
+        val enabledForPkg = isRecordingEnabledForPackage(context, resolvedPkg)
+        if (!enabledForPkg) {
+            IhDebug.log("onStartInput_blocked_or_disabled", now, pkg = resolvedPkg)
+            stopRecording()
+            return
+        }
 
-        if (isAppSwitch && charCounter > 0) {
+        val imeMeta = InputContextExtractor.toImeFieldMetadata(attribute)
+        val (fieldTypeClass, fieldTypeConf) = CaptureDiagnostics.classifyFromEditorInfo(attribute)
+        val editorHint = attribute?.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedLabel = resolveAppLabel(context, resolvedPkg)
+
+        synchronized(engineLock) {
+            isIncognitoImeActive = false
+            activeImeInputPackage = resolvedPkg
+            lastImeStartInputAtMs = now
+            currentImeMetadata = imeMeta
+
+            val isEmptyShellEditorInfo = attribute != null &&
+                attribute.inputType == InputType.TYPE_NULL &&
+                attribute.fieldId == 0 &&
+                attribute.fieldName.isNullOrEmpty() &&
+                attribute.hintText.isNullOrEmpty() &&
+                attribute.imeOptions == 0
+
+            if (!attribution.isPasswordField) {
+                IhDebug.log(
+                    event = "onStartInput",
+                    sessionId = now,
+                    charCounter = charCounter,
+                    bufferLen = workingBuffer?.length ?: 0,
+                    liveIndicesSize = liveCharIndices.size,
+                    deletionsSize = pendingDeletions.size,
+                    pkg = resolvedPkg,
+                    extra = "isRecordingActive=$isRecordingActive currentPkg=$currentPackage paused=$isSessionPaused key=$newSessionCompositeKey"
+                )
+            }
+
+            // Coordinated Accessibility path: if Accessibility ALREADY started a non-password session
+            // for this exact package in this same interaction, attach EditorInfo metadata rather than splitting.
+            val canAttachCoordinated = isCoordinatedAccessibility &&
+                isRecordingActive &&
+                isAccessibilitySessionActive &&
+                !attribution.isPasswordField &&
+                !isCurrentSessionPassword &&
+                currentPackage == resolvedPkg &&
+                (
+                    activeImeFieldKey == null ||
+                        activeImeFieldKey == newSessionCompositeKey ||
+                        isEmptyShellEditorInfo ||
+                        (currentImeMetadata?.inputType == InputType.TYPE_NULL) ||
+                        (charCounter == 0 && pendingSuppressedImeEdits.isEmpty() && (now - lastAccessibilityStartAtMs) < 1000L)
+                    )
+
+            if (canAttachCoordinated) {
+                if (!isEmptyShellEditorInfo || activeImeFieldKey == null) {
+                    activeImeFieldKey = newSessionCompositeKey
+                    currentFieldFingerprint = resolvedFingerprint
+                    sessionFieldKey = newSessionCompositeKey
+                }
+                currentUserId = resolvedUserId ?: currentUserId
+                accessibilityConfirmedForSession = true
+                val existingCtx = currentFieldContext
+                val mergedType = resolveCombinedFieldTypeLocked(
+                    accType = existingCtx?.fieldType ?: CaptureDiagnostics.FieldClassification.UNKNOWN,
+                    imeType = fieldTypeClass,
+                    pkg = resolvedPkg
+                )
+                val mergedConf = maxOf(existingCtx?.contextConfidence ?: 0f, maxOf(attribution.confidence, fieldTypeConf))
+                val mergedStatus = when {
+                    mergedType == CaptureDiagnostics.FieldClassification.UNKNOWN -> CaptureDiagnostics.FieldIdentityStatus.UNAVAILABLE
+                    existingCtx?.detectionSource == CaptureDiagnostics.ContextDetectionSource.ACCESSIBILITY ||
+                        existingCtx?.detectionSource == CaptureDiagnostics.ContextDetectionSource.COMBINED -> {
+                        if (mergedConf >= 0.75f) CaptureDiagnostics.FieldIdentityStatus.VERIFIED else CaptureDiagnostics.FieldIdentityStatus.PARTIAL
+                    }
+                    else -> if (mergedConf >= 0.85f) CaptureDiagnostics.FieldIdentityStatus.VERIFIED else CaptureDiagnostics.FieldIdentityStatus.PARTIAL
+                }
+                currentFieldContext = CaptureDiagnostics.FieldContext(
+                    packageName = resolvedPkg,
+                    appLabel = resolvedLabel,
+                    fieldLabel = existingCtx?.fieldLabel ?: imeMeta?.label ?: editorHint,
+                    fieldHint = editorHint ?: existingCtx?.fieldHint,
+                    fieldType = mergedType,
+                    viewIdName = existingCtx?.viewIdName ?: imeMeta?.fieldName,
+                    sessionId = currentLifecycleId,
+                    contextConfidence = mergedConf,
+                    inputType = attribute?.inputType ?: existingCtx?.inputType ?: 0,
+                    detectionSource = if (existingCtx != null && existingCtx.detectionSource != CaptureDiagnostics.ContextDetectionSource.IME) {
+                        CaptureDiagnostics.ContextDetectionSource.COMBINED
+                    } else {
+                        CaptureDiagnostics.ContextDetectionSource.IME
+                    },
+                    lastConfirmedTimestamp = now,
+                    identityStatus = mergedStatus,
+                    fieldKey = currentAccessibilityFieldKey ?: resolvedFingerprint
+                )
+                isSessionPaused = false
+                liveState = LiveState.ACTIVE
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.IME,
+                        eventType = "coordinated_ime_attached_to_accessibility",
+                        sessionId = currentLifecycleId,
+                        timestamp = now,
+                        captureConfidence = maxOf(currentCaptureConfidence, attribution.confidence),
+                        detail = "pkg=$resolvedPkg fieldType=${mergedType.name} status=${mergedStatus.name}"
+                    )
+                )
+                return
+            }
+
+            // Do not let a transient unfocused TYPE_NULL window rebind wipe an active same-package IME session
+            if (isRecordingActive &&
+                isEmptyShellEditorInfo &&
+                currentPackage == resolvedPkg &&
+                (charCounter > 0 || pendingSuppressedImeEdits.isNotEmpty())
+            ) {
+                isSessionPaused = false
+                liveState = LiveState.ACTIVE
+                return
+            }
+
+            // Composite key resume check (userId, packageName, fieldFingerprint)
+            val isSameField = (newSessionCompositeKey == sessionFieldKey) && (attribution.isPasswordField == isCurrentSessionPassword)
+            var resumed = false
+
+            if (!isSameField && pendingSuppressedImeEdits.isNotEmpty()) {
+                promoteSuppressedImeEditsLocked(context)
+            }
+
+            if (isSameField) {
+                pendingSnapshotJob?.cancel()
+                pendingSnapshotJob = null
+            }
+
+            if (isSessionPaused && isRecordingActive && isSameField && charCounter > 0) {
+                val liveShadow = getLiveShadowTextLocked()
+                if (!initialFieldText.isNullOrEmpty()) {
+                    if (initialFieldText != liveShadow) {
+                        // External edit happened while keyboard was hidden: reconcile workingBuffer and keep same lifecycle
+                        workingBuffer = StringBuilder(initialFieldText)
+                        liveCharIndices.clear()
+                        for (i in 0 until initialFieldText.length) {
+                            liveCharIndices.add(i)
+                        }
+                        charCounter = initialFieldText.length
+                        pendingDeletions.clear()
+                        persistedDeletionsCount = 0
+                        needsDeletionResync = false
+                        cursorPosition = when {
+                            initialCursorPos != null -> initialCursorPos.coerceIn(0, initialFieldText.length)
+                            attribute != null && attribute.initialSelStart > 0 -> attribute.initialSelStart.coerceIn(0, initialFieldText.length)
+                            else -> initialFieldText.length
+                        }
+                    }
+                    isSessionPaused = false
+                    liveState = LiveState.ACTIVE
+                    resumed = true
+                    Log.d("SessionKey", "key=($resolvedUserId,$resolvedPkg,$resolvedFingerprint) resume=$resumed")
+                    if (!attribution.isPasswordField) {
+                        IhDebug.log("onStartInput_resumed_session", now, pkg = resolvedPkg)
+                    }
+                    return
+                } else if (!isTestMode && initialFieldText == null) {
+                    // Transient null InputConnection during fast app/window switch: resume safely without false close
+                    isSessionPaused = false
+                    liveState = LiveState.ACTIVE
+                    resumed = true
+                    Log.d("SessionKey", "key=($resolvedUserId,$resolvedPkg,$resolvedFingerprint) resume=$resumed (transient-null-ic)")
+                    return
+                } else {
+                    val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                        STATUS_SENT
+                    } else {
+                        STATUS_LEFT_FIELD
+                    }
+                    closeSession(context, status)
+                }
+            } else if (isSessionPaused && charCounter > 0) {
+                // Field or app changed while paused: flush and finalize previous session accurately
+                pendingSnapshotJob?.cancel()
+                pendingSnapshotJob = null
+                flushPendingVersion(context)
+                commitSnapshotRow(context)
+                val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                    STATUS_SENT
+                } else {
+                    STATUS_LEFT_FIELD
+                }
+                closeSession(context, status)
+            }
+
+            Log.d("SessionKey", "key=($resolvedUserId,$resolvedPkg,$resolvedFingerprint) resume=$resumed")
+
+            // Detect foreground app or field changes while an active session exists (even if previous was "unknown")
+            val isAppOrFieldSwitch = isRecordingActive && !isSameField
+
+            if (isAppOrFieldSwitch && charCounter > 0) {
+                pendingSnapshotJob?.cancel()
+                pendingSnapshotJob = null
+                flushPendingVersion(context)
+                commitSnapshotRow(context)
+                val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                    STATUS_SENT
+                } else {
+                    STATUS_LEFT_FIELD
+                }
+                closeSession(context, status)
+            } else if (isAppOrFieldSwitch) {
+                pendingVersionDebounceJob?.cancel()
+                pendingVersionDebounceJob = null
+                pendingSnapshotJob?.cancel()
+                pendingSnapshotJob = null
+            }
+
+            // Open or resume session scoped to (userId, packageName, fieldFingerprint)
+            val cachedLifecycle = fieldLifecycleCache[newSessionCompositeKey]
+            val shouldReuseCachedLifecycle = !attribution.isPasswordField &&
+                cachedLifecycle != null &&
+                !cachedLifecycle.isPasswordEntry &&
+                isDraftOrEditableLifecycleMatch(cachedLifecycle.status, cachedLifecycle.lastText, initialFieldText)
+
+            isRecordingActive = true
+            isAccessibilitySessionActive = false
+            accessibilityConfirmedForSession = false
+            accessibilityTextConfirmedInSession = false
+            pendingSuppressedImeEdits.clear()
+            pendingImeWatchdogJob?.cancel()
+            pendingImeWatchdogJob = null
+            currentAccessibilityFieldKey = null
+            isAccessibilityFieldUnexposed = false
+            isCurrentTextUncertain = false
+            currentCaptureConfidence = attribution.confidence
+            lastObservedAccessibilityText = null
+            activeImeFieldKey = newSessionCompositeKey
+            currentPackage = resolvedPkg
+            currentAppLabel = resolvedLabel
+            currentUserId = resolvedUserId
+            currentAttributionConfidence = attribution.confidence
+            currentAttributionEvidence = encodeEvidence(attribution.evidence)
+            currentFieldFingerprint = resolvedFingerprint
+            isCurrentSessionPassword = attribution.isPasswordField
+
+            val isRetryWindow = !attribution.isPasswordField &&
+                lastTerminalNormalizedText != null &&
+                (now - lastTerminalTimestamp <= 30_000L)
+            mergedFromSessionId = 0L
+            mergedPrefixText = ""
+
+            var needsAsyncDbLifecycleLookup = false
+            var startTsToUse = now
+            var rowIdToUse = 0L
+
+            if (shouldReuseCachedLifecycle) {
+                currentLifecycleId = cachedLifecycle!!.lifecycleId
+                rowIdToUse = cachedLifecycle.rowId
+                startTsToUse = cachedLifecycle.startTimestamp
+                currentVaultEntryId = cachedLifecycle.vaultEntryId
+                lastTerminalNormalizedText = null
+                lastTerminalRowId = null
+                lastTerminalTimestamp = 0L
+            } else if (isRetryWindow && (newSessionCompositeKey == lastClosedSessionKey || resolvedPkg == lastClosedSessionPackage())) {
+                // Keep existing currentLifecycleId & lastTerminal* for 30s retry chaining
+                currentVaultEntryId = null
+            } else {
+                currentLifecycleId = java.util.UUID.randomUUID().toString()
+                currentVaultEntryId = if (attribution.isPasswordField) {
+                    java.util.UUID.randomUUID().toString()
+                } else {
+                    null
+                }
+                lastTerminalNormalizedText = null
+                lastTerminalRowId = null
+                lastTerminalTimestamp = 0L
+                if (!isTestMode && !initialFieldText.isNullOrEmpty() && !attribution.isPasswordField) {
+                    needsAsyncDbLifecycleLookup = true
+                }
+            }
+
+            currentRecipientContext = RecipientContext.UNKNOWN
+            currentWindowId = -1
+            pendingSuppressedImeEdits.clear()
+            pendingImeWatchdogJob?.cancel()
+            pendingImeWatchdogJob = null
+            accessibilityTextConfirmedInSession = false
+            val imeFieldConf = minOf(attribution.confidence, fieldTypeConf)
+            val imeFieldStatus = when {
+                attribution.isPasswordField -> CaptureDiagnostics.FieldIdentityStatus.UNAVAILABLE
+                fieldTypeClass == CaptureDiagnostics.FieldClassification.UNKNOWN || imeFieldConf < 0.30f -> CaptureDiagnostics.FieldIdentityStatus.UNAVAILABLE
+                imeFieldConf >= 0.85f -> CaptureDiagnostics.FieldIdentityStatus.VERIFIED
+                imeFieldConf >= 0.55f -> CaptureDiagnostics.FieldIdentityStatus.PARTIAL
+                else -> CaptureDiagnostics.FieldIdentityStatus.UNCERTAIN
+            }
+            currentFieldContext = CaptureDiagnostics.FieldContext(
+                packageName = resolvedPkg,
+                appLabel = resolvedLabel,
+                fieldLabel = if (attribution.isPasswordField) null else (imeMeta?.label ?: editorHint),
+                fieldHint = if (attribution.isPasswordField) null else editorHint,
+                fieldType = if (attribution.isPasswordField) CaptureDiagnostics.FieldClassification.UNKNOWN else fieldTypeClass,
+                viewIdName = if (attribution.isPasswordField) null else attribute?.fieldName,
+                sessionId = currentLifecycleId,
+                contextConfidence = imeFieldConf,
+                inputType = if (attribution.isPasswordField) 0 else (attribute?.inputType ?: 0),
+                detectionSource = CaptureDiagnostics.ContextDetectionSource.IME,
+                lastConfirmedTimestamp = now,
+                identityStatus = imeFieldStatus,
+                fieldKey = resolvedFingerprint
+            )
+
+            activeSessionToken++
+            val sessionToken = activeSessionToken
+
+            val initialStr = initialFieldText ?: ""
+            lastVersionAt = now
+            lastVersionText = if (attribution.isPasswordField) "" else initialStr
+            currentCheckpointRowId = rowIdToUse
+            currentSessionRowId = rowIdToUse
+            sessionStartTimestamp = startTsToUse
+            sessionFieldKey = newSessionCompositeKey
+            isSessionPaused = false
+            liveState = LiveState.ACTIVE
+            lastActionWasSubmit = false
+            lastActionTimestamp = 0L
+            lastKeystrokeTimestamp = 0L
+            lastCheckpointKeystrokeCount = 0
+            lastCheckpointTimestamp = 0L
+            persistedDeletionsCount = 0
+            needsDeletionResync = false
+            isSequentialDeletion = false
+            sawSelectionDelete = false
+            hadFullSelectionBeforeClear = false
+            composingText = ""
+
+            // Sub-phase 3.3.a: Initial text snapshot
+            initialText = if (attribution.isPasswordField) "" else initialStr
+            liveCharIndices.clear()
+            pendingDeletions.clear()
+
+            if (initialStr.isNotEmpty()) {
+                workingBuffer = StringBuilder(initialStr)
+                charCounter = initialStr.length
+                for (i in 0 until initialStr.length) {
+                    liveCharIndices.add(i)
+                }
+                cursorPosition = when {
+                    initialCursorPos != null -> initialCursorPos.coerceIn(0, initialStr.length)
+                    attribute != null && attribute.initialSelStart > 0 -> attribute.initialSelStart.coerceIn(0, initialStr.length)
+                    else -> initialStr.length
+                }
+            } else {
+                workingBuffer = StringBuilder()
+                charCounter = 0
+                cursorPosition = 0
+            }
+
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "session_started",
+                    sessionId = currentLifecycleId,
+                    timestamp = now,
+                    contextTransition = "pkg=$resolvedPkg",
+                    captureConfidence = currentCaptureConfidence
+                )
+            )
+
+            if (needsAsyncDbLifecycleLookup) {
+                val appContext = context.applicationContext
+                val provisionalLifecycleId = currentLifecycleId
+                enqueueDbTask {
+                    val db = InputHistoryDatabase.getInstance(appContext)
+                    val found = db.inputHistoryDao().findLatestSessionForField(
+                        appPackage = resolvedPkg,
+                        userId = resolvedUserId,
+                        fieldFingerprint = resolvedFingerprint
+                    )
+                    if (found != null && !found.is_password_entry && isDraftOrEditableLifecycleMatch(found.status, found.final_text, initialFieldText)) {
+                        synchronized(engineLock) {
+                            lifecycleAliasMap[provisionalLifecycleId] = found.lifecycle_id
+                            if (activeSessionToken == sessionToken) {
+                                currentLifecycleId = found.lifecycle_id
+                                currentSessionRowId = found.id
+                                currentCheckpointRowId = found.id
+                                sessionStartTimestamp = minOf(sessionStartTimestamp, found.start_timestamp)
+                            }
+                            recordFieldLifecycleCacheLocked(
+                                key = newSessionCompositeKey,
+                                lifecycleId = found.lifecycle_id,
+                                rowId = found.id,
+                                startTimestamp = found.start_timestamp,
+                                lastText = initialStr.ifEmpty { found.final_text },
+                                status = found.status,
+                                updatedAt = found.end_timestamp,
+                                isPasswordEntry = found.is_password_entry,
+                                vaultEntryId = found.vault_entry_id
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun lastClosedSessionPackage(): String {
+        val key = lastClosedSessionKey
+        val parts = key.removePrefix("(").removeSuffix(")").split(",")
+        return if (parts.size >= 2) parts[1] else ""
+    }
+
+    private fun encodeEvidence(evidence: List<String>): String {
+        return evidence.joinToString(prefix = "[\"", separator = "\",\"", postfix = "\"]")
+    }
+
+    fun setAccessibilityServiceConnected(connected: Boolean) {
+        synchronized(engineLock) {
+            isAccessibilityServiceConnected = connected
+            if (!connected) {
+                isAccessibilitySessionActive = false
+                accessibilityConfirmedForSession = false
+                currentAccessibilityFieldKey = null
+                isAccessibilityFieldUnexposed = false
+            }
+        }
+    }
+
+    private fun getLiveShadowTextLocked(): String {
+        val buf = workingBuffer ?: return ""
+        val sb = StringBuilder(liveCharIndices.size)
+        for (idx in liveCharIndices) {
+            if (idx in 0 until buf.length) {
+                sb.append(buf[idx])
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun isRecordingEnabledForPackage(context: Context, packageName: String): Boolean {
+        return if (isTestMode) {
+            testRecordInputHistory && !testBlockedPackages.contains(packageName)
+        } else {
+            val config = Config.newInstance(context)
+            config.recordInputHistory && !config.blockedHistoryPackages.contains(packageName)
+        }
+    }
+
+    fun isAccessibilityPrimaryActive(context: Context): Boolean {
+        if (!isAccessibilityServiceConnected) return false
+        return try {
+            if (isTestMode) testRecordInputHistory else Config.newInstance(context).recordInputHistory
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isImeFallbackSuppressedForAccessibility(context: Context): Boolean {
+        return synchronized(engineLock) {
+            isAccessibilityPrimaryActive(context) &&
+                !isCurrentSessionPassword &&
+                accessibilityConfirmedForSession &&
+                !isAccessibilityFieldUnexposed
+        }
+    }
+
+    fun updateImeContextForAccessibility(context: Context, attribute: EditorInfo?) {
+        val now = System.currentTimeMillis()
+        val ownPkg = try { context.packageName } catch (_: Exception) { "" }
+        if (attribute?.packageName != null && attribute.packageName !in setOf("com.android.systemui", "android", ownPkg)) {
+            recentPackageRing.recordPackage(attribute.packageName, now)
+        }
+        val isIncognito = attribute != null && ((attribute.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0)
+        val imeMeta = if (isIncognito) null else InputContextExtractor.toImeFieldMetadata(attribute)
+        synchronized(engineLock) {
+            isIncognitoImeActive = isIncognito
+            currentImeMetadata = imeMeta
+        }
+        if (isIncognito) {
+            stopRecording()
+        }
+    }
+
+    fun getCurrentImeMetadataForContext(): ImeFieldMetadata? {
+        return synchronized(engineLock) {
+            if (isIncognitoImeActive || isCurrentSessionPassword) null else currentImeMetadata
+        }
+    }
+
+    fun onAccessibilityBlockedOrSensitive(
+        context: Context? = null,
+        packageName: String? = null,
+        reason: String = "sensitive_or_excluded"
+    ) {
+        synchronized(engineLock) {
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                    eventType = "blocked_or_sensitive",
+                    sessionId = currentLifecycleId,
+                    timestamp = System.currentTimeMillis(),
+                    failureCategory = CaptureDiagnostics.FailureCategory.SENSITIVE_FIELD_EXCLUSION,
+                    captureConfidence = 0f,
+                    detail = "pkg=${packageName ?: currentPackage} reason=$reason"
+                )
+            )
+            val matchesCurrentOrUnknown = packageName == null || packageName == currentPackage
+            if (isRecordingActive && (isAccessibilitySessionActive || matchesCurrentOrUnknown)) {
+                if (context != null && charCounter > 0 && !isCurrentSessionPassword && packageName != currentPackage) {
+                    closeSession(context, STATUS_LEFT_FIELD)
+                } else {
+                    stopRecording()
+                }
+            }
+            isAccessibilitySessionActive = false
+            accessibilityConfirmedForSession = false
+            currentRecipientContext = RecipientContext.UNKNOWN
+            currentWindowId = -1
+        }
+    }
+
+    fun onAccessibilityFieldUnexposed(packageName: String, fieldKey: String) {
+        synchronized(engineLock) {
+            if (isRecordingActive && currentPackage == packageName) {
+                isAccessibilityFieldUnexposed = true
+                accessibilityConfirmedForSession = false
+                currentCaptureConfidence = minOf(currentCaptureConfidence, 0.7f)
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                        eventType = "field_not_exposed_fallback_to_ime",
+                        sessionId = currentLifecycleId,
+                        timestamp = System.currentTimeMillis(),
+                        reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.FALLBACK_TO_IME,
+                        failureCategory = CaptureDiagnostics.FailureCategory.FIELD_NOT_EXPOSED,
+                        captureConfidence = currentCaptureConfidence,
+                        detail = "pkg=$packageName fieldKey=$fieldKey"
+                    )
+                )
+            }
+        }
+    }
+
+    fun getActiveImePackageWithin(windowMs: Long): String? {
+        synchronized(engineLock) {
+            val pkg = activeImeInputPackage ?: return null
+            if ((System.currentTimeMillis() - lastImeStartInputAtMs) <= windowMs) {
+                return pkg
+            }
+            return null
+        }
+    }
+
+    fun getLastAccessibilityStartElapsedWithin(windowMs: Long): Boolean {
+        synchronized(engineLock) {
+            return (System.currentTimeMillis() - lastAccessibilityStartAtMs) <= windowMs
+        }
+    }
+
+    fun ensureRecordingActiveFromIme(
+        context: Context,
+        attribute: EditorInfo?,
+        initialFieldText: String? = null,
+        initialCursorPos: Int? = null
+    ) {
+        if (isRecordingActive || attribute == null) return
+        val pkg = attribute.packageName?.trim().orEmpty()
+        if (pkg.isNotEmpty() && pkg == context.packageName) return
+        val accessibilityPrimary = isAccessibilityPrimaryActive(context)
+        val allowPasswordCapture = PasswordCaptureService.canCapturePasswords(context)
+        val isPasswordSessionForIme = if (accessibilityPrimary && allowPasswordCapture) {
+            AttributionResolver.resolveAttribution(
+                attribute = attribute,
+                binding = currentInputBinding,
+                recentRing = recentPackageRing,
+                contextPackageName = context.packageName,
+                allowPasswordCapture = true
+            ).isPasswordField
+        } else {
+            false
+        }
+        onStartInput(
+            context = context,
+            attribute = attribute,
+            initialFieldText = initialFieldText,
+            initialCursorPos = initialCursorPos,
+            isCoordinatedAccessibility = accessibilityPrimary && !isPasswordSessionForIme
+        )
+    }
+
+    fun recordSuppressedImeEdit(
+        context: Context,
+        edit: PendingImeEdit,
+        fallbackFieldText: String? = null
+    ) {
+        synchronized(engineLock) {
+            if (!isRecordingActive || isCurrentSessionPassword) return
+            pendingSuppressedImeEdits.add(edit)
+            pendingImeWatchdogJob?.cancel()
+            val delayMs = imeWatchdogDelayMs
+            if (delayMs <= 0L) {
+                promoteSuppressedImeEditsLocked(context, fallbackFieldText)
+                return
+            }
+            val token = activeSessionToken
+            val appContext = context.applicationContext ?: context
+            pendingImeWatchdogJob = scope.launch(ioDispatcher) {
+                delay(delayMs)
+                withContext(mainDispatcher) {
+                    synchronized(engineLock) {
+                        if (isRecordingActive &&
+                            activeSessionToken == token &&
+                            pendingSuppressedImeEdits.isNotEmpty()
+                        ) {
+                            promoteSuppressedImeEditsLocked(appContext, fallbackFieldText)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun flushPendingImeRecovery(context: Context, actualFieldText: String? = null) {
+        synchronized(engineLock) {
+            if (!isRecordingActive) return
+            if (pendingSuppressedImeEdits.isNotEmpty()) {
+                promoteSuppressedImeEditsLocked(context, actualFieldText)
+            }
+        }
+    }
+
+    private fun promoteSuppressedImeEditsLocked(
+        context: Context?,
+        actualFieldText: String? = null
+    ): Boolean {
+        if (pendingSuppressedImeEdits.isEmpty()) return false
+        pendingImeWatchdogJob?.cancel()
+        pendingImeWatchdogJob = null
+        val edits = ArrayList(pendingSuppressedImeEdits)
+        pendingSuppressedImeEdits.clear()
+
+        isAccessibilityFieldUnexposed = true
+        accessibilityConfirmedForSession = false
+
+        var closedMidReplay = false
+        for (edit in edits) {
+            if (!isRecordingActive) break
+            when (edit) {
+                is PendingImeEdit.Insert -> onKeystroke(edit.text, context)
+                is PendingImeEdit.Backspace -> {
+                    if (context != null) onBackspace(context)
+                }
+                is PendingImeEdit.WordDelete -> {
+                    if (context != null) onWordDeleted(context, edit.count)
+                }
+                is PendingImeEdit.ReplaceBefore -> {
+                    if (context != null) onReplaceBeforeCursor(context, edit.deleteCount, edit.newText)
+                }
+                is PendingImeEdit.SelectionReplace -> {
+                    if (context != null) onSelectionReplaced(context, edit.deletedLength, edit.newText)
+                }
+                is PendingImeEdit.ExternalInsert -> {
+                    if (context != null) onExternalInsert(context, edit.text)
+                }
+            }
+            if (charCounter == 0 && edits.lastOrNull() !== edit) {
+                closedMidReplay = true
+            }
+        }
+
+        if (!closedMidReplay && actualFieldText != null && actualFieldText != getLiveShadowTextLocked() && context != null && isRecordingActive) {
+            onShadowDrift(actualFieldText, getLiveShadowTextLocked(), context)
+        }
+
+        CaptureDiagnostics.record(
+            CaptureDiagnostics.CaptureDiagnosticEvent(
+                source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                eventType = "ime_watchdog_recovered_missed_accessibility",
+                sessionId = currentLifecycleId,
+                timestamp = System.currentTimeMillis(),
+                reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.FALLBACK_TO_IME,
+                failureCategory = CaptureDiagnostics.FailureCategory.MISSING_EVENT,
+                captureConfidence = minOf(currentCaptureConfidence, 0.8f),
+                detail = "pkg=$currentPackage editsRecovered=${edits.size}"
+            )
+        )
+        return true
+    }
+
+    fun onAccessibilityWindowChangedWithoutEditableFocus(context: Context, packageName: String) {
+        synchronized(engineLock) {
+            if (isRecordingActive && pendingSuppressedImeEdits.isNotEmpty()) {
+                promoteSuppressedImeEditsLocked(context)
+            }
+            if (!isRecordingActive || !isAccessibilitySessionActive || charCounter == 0) {
+                currentRecipientContext = RecipientContext.UNKNOWN
+                currentWindowId = -1
+                return
+            }
+            if (currentPackage == packageName || packageName.isEmpty()) return
+
+            pendingSnapshotJob?.cancel()
+            pendingSnapshotJob = null
+            flushPendingVersion(context)
+            commitSnapshotRow(context)
             val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
                 STATUS_SENT
             } else {
                 STATUS_LEFT_FIELD
             }
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                    eventType = "window_left_without_focus",
+                    sessionId = currentLifecycleId,
+                    timestamp = System.currentTimeMillis(),
+                    contextTransition = "$currentPackage->$packageName",
+                    failureCategory = CaptureDiagnostics.FailureCategory.APP_TRANSITION,
+                    captureConfidence = currentCaptureConfidence
+                )
+            )
             closeSession(context, status)
+            currentRecipientContext = RecipientContext.UNKNOWN
+            currentWindowId = -1
+        }
+    }
+
+    fun onAccessibilitySelectionChanged(
+        packageName: String,
+        fieldKey: String,
+        selStart: Int,
+        selEnd: Int
+    ) {
+        synchronized(engineLock) {
+            if (!isRecordingActive || !isAccessibilitySessionActive) return
+            val matchesField = currentPackage == packageName &&
+                (currentFieldFingerprint == fieldKey || currentAccessibilityFieldKey == fieldKey)
+            if (!matchesField) return
+
+            val liveLen = liveCharIndices.size
+            if (selStart >= 0 && selEnd > selStart) {
+                val minSel = minOf(selStart, selEnd)
+                val maxSel = maxOf(selStart, selEnd)
+                hadFullSelectionBeforeClear = (minSel == 0 && maxSel >= liveLen && liveLen > 0)
+            } else {
+                hadFullSelectionBeforeClear = false
+                if (selStart >= 0) {
+                    cursorPosition = mapLiveIndexToBufferIndexLocked(selStart)
+                }
+            }
+        }
+    }
+
+    fun onAccessibilityFocusOrWindowChanged(
+        context: Context,
+        packageName: String,
+        fieldKey: String,
+        currentText: String,
+        selStart: Int,
+        selEnd: Int,
+        isPassword: Boolean,
+        isSensitive: Boolean,
+        fieldHint: String? = null,
+        fieldLabel: String? = null,
+        fieldClassification: CaptureDiagnostics.FieldClassification = CaptureDiagnostics.FieldClassification.UNKNOWN,
+        fieldConfidence: Float = 0.8f,
+        viewIdName: String? = null,
+        inputType: Int = 0,
+        fieldIdentityStatus: CaptureDiagnostics.FieldIdentityStatus? = null,
+        detectionSource: CaptureDiagnostics.ContextDetectionSource? = null,
+        recipientContext: RecipientContext = RecipientContext.UNKNOWN,
+        windowId: Int = -1
+    ) {
+        if (isPassword || isSensitive || isIncognitoImeActive) {
+            onAccessibilityBlockedOrSensitive(context, packageName, "focus_sensitive")
+            return
+        }
+        if (!isRecordingEnabledForPackage(context, packageName)) {
+            onAccessibilityBlockedOrSensitive(context, packageName, "excluded_package")
+            return
         }
 
-        // 2. Check if recording is disabled globally or for this specific app
-        if (isTestMode) {
-            if (!testRecordInputHistory || testBlockedPackages.contains(newPackage)) {
-                IhDebug.log("onStartInput_blocked_or_disabled", now, pkg = newPackage)
-                stopRecording()
+        val now = System.currentTimeMillis()
+        recentPackageRing.recordPackage(packageName, now)
+        val compositeKey = "(null,$packageName,$fieldKey)"
+
+        synchronized(engineLock) {
+            val isConversationSwitch = isRecordingActive &&
+                !isCurrentSessionPassword &&
+                currentPackage == packageName &&
+                isConversationRecipientSwitchLocked(
+                    existingRecipient = currentRecipientContext,
+                    incomingRecipient = recipientContext,
+                    existingFieldType = currentFieldContext?.fieldType,
+                    incomingFieldType = fieldClassification
+                )
+
+            val matchesExistingAccessibilityField = !isConversationSwitch &&
+                isRecordingActive &&
+                !isCurrentSessionPassword &&
+                currentPackage == packageName &&
+                (sessionFieldKey == compositeKey || currentAccessibilityFieldKey == fieldKey || currentAccessibilityFieldKey == null)
+
+            if (matchesExistingAccessibilityField) {
+                val wasAccessibilityActiveBefore = isAccessibilitySessionActive
+                isAccessibilitySessionActive = true
+                accessibilityConfirmedForSession = true
+                isAccessibilityFieldUnexposed = false
+                currentAccessibilityFieldKey = fieldKey
+                lastAccessibilityStartAtMs = now
+                lastObservedAccessibilityText = currentText
+                isSessionPaused = false
+                liveState = LiveState.ACTIVE
+                updateAccessibilityContextLocked(
+                    packageName = packageName,
+                    context = context,
+                    fieldHint = fieldHint,
+                    fieldLabel = fieldLabel,
+                    fieldClassification = fieldClassification,
+                    fieldConfidence = fieldConfidence,
+                    viewIdName = viewIdName,
+                    inputType = inputType,
+                    fieldIdentityStatus = fieldIdentityStatus,
+                    detectionSource = detectionSource,
+                    fieldKey = fieldKey,
+                    now = now
+                )
+                updateRecipientContextOnAttachLocked(recipientContext, windowId, now)
+
+                val liveShadow = getLiveShadowTextLocked()
+                val isStaleEmptyAttachDuringFastTyping = !wasAccessibilityActiveBefore &&
+                    currentText.isEmpty() &&
+                    liveShadow.isNotEmpty() &&
+                    (now - lastKeystrokeTimestamp <= 600L)
+                if (currentText != liveShadow && !isStaleEmptyAttachDuringFastTyping) {
+                    if (currentText.isNotEmpty()) {
+                        pendingSuppressedImeEdits.clear()
+                        pendingImeWatchdogJob?.cancel()
+                        pendingImeWatchdogJob = null
+                        accessibilityTextConfirmedInSession = true
+                    }
+                    applyAccessibilityDiffLocked(
+                        context = context,
+                        newText = currentText,
+                        beforeTextHint = null,
+                        fromIndexHint = -1,
+                        removedCountHint = -1,
+                        addedCountHint = -1,
+                        selStart = selStart,
+                        selEnd = selEnd
+                    )
+                }
                 return
             }
+
+            if (isRecordingActive && pendingSuppressedImeEdits.isNotEmpty()) {
+                promoteSuppressedImeEditsLocked(context)
+            }
+
+            if (isRecordingActive && charCounter > 0 && (sessionFieldKey != compositeKey || isConversationSwitch)) {
+                pendingSnapshotJob?.cancel()
+                pendingSnapshotJob = null
+                flushPendingVersion(context)
+                commitSnapshotRow(context)
+                val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                    STATUS_SENT
+                } else {
+                    STATUS_LEFT_FIELD
+                }
+                closeSession(context, status)
+            }
+
+            startAccessibilitySessionLocked(
+                context = context,
+                packageName = packageName,
+                fieldKey = fieldKey,
+                initialFieldText = currentText,
+                selStart = selStart,
+                now = now,
+                fieldHint = fieldHint,
+                fieldLabel = fieldLabel,
+                fieldClassification = fieldClassification,
+                fieldConfidence = fieldConfidence,
+                viewIdName = viewIdName,
+                inputType = inputType,
+                fieldIdentityStatus = fieldIdentityStatus,
+                detectionSource = detectionSource,
+                recipientContext = recipientContext,
+                windowId = windowId
+            )
+        }
+    }
+
+    fun onAccessibilityTextChanged(
+        context: Context,
+        packageName: String,
+        fieldKey: String,
+        newText: String,
+        beforeTextHint: String?,
+        fromIndexHint: Int,
+        removedCountHint: Int,
+        addedCountHint: Int,
+        selStart: Int,
+        selEnd: Int,
+        isPassword: Boolean,
+        isSensitive: Boolean,
+        fieldHint: String? = null,
+        fieldLabel: String? = null,
+        fieldClassification: CaptureDiagnostics.FieldClassification = CaptureDiagnostics.FieldClassification.UNKNOWN,
+        fieldConfidence: Float = 0.8f,
+        viewIdName: String? = null,
+        inputType: Int = 0,
+        fieldIdentityStatus: CaptureDiagnostics.FieldIdentityStatus? = null,
+        detectionSource: CaptureDiagnostics.ContextDetectionSource? = null,
+        recipientContext: RecipientContext = RecipientContext.UNKNOWN,
+        windowId: Int = -1
+    ) {
+        if (isPassword || isSensitive || isIncognitoImeActive) {
+            onAccessibilityBlockedOrSensitive(context, packageName, "text_sensitive")
+            return
+        }
+        if (!isRecordingEnabledForPackage(context, packageName)) {
+            onAccessibilityBlockedOrSensitive(context, packageName, "excluded_package")
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        recentPackageRing.recordPackage(packageName, now)
+        val compositeKey = "(null,$packageName,$fieldKey)"
+
+        synchronized(engineLock) {
+            val isConversationSwitch = isRecordingActive &&
+                !isCurrentSessionPassword &&
+                currentPackage == packageName &&
+                isConversationRecipientSwitchLocked(
+                    existingRecipient = currentRecipientContext,
+                    incomingRecipient = recipientContext,
+                    existingFieldType = currentFieldContext?.fieldType,
+                    incomingFieldType = fieldClassification
+                )
+
+            val canAttachToActiveSession = !isConversationSwitch &&
+                isRecordingActive &&
+                !isCurrentSessionPassword &&
+                currentPackage == packageName &&
+                (sessionFieldKey == compositeKey || currentAccessibilityFieldKey == fieldKey || currentAccessibilityFieldKey == null)
+
+            if (!canAttachToActiveSession) {
+                if (isRecordingActive && pendingSuppressedImeEdits.isNotEmpty()) {
+                    promoteSuppressedImeEditsLocked(context)
+                }
+                if (isRecordingActive && charCounter > 0 && (sessionFieldKey != compositeKey || isConversationSwitch)) {
+                    pendingSnapshotJob?.cancel()
+                    pendingSnapshotJob = null
+                    flushPendingVersion(context)
+                    commitSnapshotRow(context)
+                    val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                        STATUS_SENT
+                    } else {
+                        STATUS_LEFT_FIELD
+                    }
+                    closeSession(context, status)
+                }
+
+                // If beforeTextHint is present and non-empty while starting fresh, seed initial buffer from it so diff is exact
+                val seedText = if (!beforeTextHint.isNullOrEmpty() && beforeTextHint != newText) beforeTextHint else ""
+                if (seedText.isEmpty() && newText.isEmpty()) {
+                    return
+                }
+                startAccessibilitySessionLocked(
+                    context = context,
+                    packageName = packageName,
+                    fieldKey = fieldKey,
+                    initialFieldText = seedText,
+                    selStart = selStart,
+                    now = now,
+                    fieldHint = fieldHint,
+                    fieldLabel = fieldLabel,
+                    fieldClassification = fieldClassification,
+                    fieldConfidence = fieldConfidence,
+                    viewIdName = viewIdName,
+                    inputType = inputType,
+                    fieldIdentityStatus = fieldIdentityStatus,
+                    detectionSource = detectionSource,
+                    recipientContext = recipientContext,
+                    windowId = windowId
+                )
+            } else {
+                currentAccessibilityFieldKey = fieldKey
+                updateAccessibilityContextLocked(
+                    packageName = packageName,
+                    context = context,
+                    fieldHint = fieldHint,
+                    fieldLabel = fieldLabel,
+                    fieldClassification = fieldClassification,
+                    fieldConfidence = fieldConfidence,
+                    viewIdName = viewIdName,
+                    inputType = inputType,
+                    fieldIdentityStatus = fieldIdentityStatus,
+                    detectionSource = detectionSource,
+                    fieldKey = fieldKey,
+                    now = now
+                )
+                updateRecipientContextOnAttachLocked(recipientContext, windowId, now)
+            }
+
+            isAccessibilitySessionActive = true
+            accessibilityConfirmedForSession = true
+            accessibilityTextConfirmedInSession = true
+            pendingSuppressedImeEdits.clear()
+            pendingImeWatchdogJob?.cancel()
+            pendingImeWatchdogJob = null
+            isAccessibilityFieldUnexposed = false
+            lastAccessibilityStartAtMs = maxOf(lastAccessibilityStartAtMs, now)
+            lastObservedAccessibilityText = newText
+            isSessionPaused = false
+            liveState = LiveState.ACTIVE
+
+            applyAccessibilityDiffLocked(
+                context = context,
+                newText = newText,
+                beforeTextHint = beforeTextHint,
+                fromIndexHint = fromIndexHint,
+                removedCountHint = removedCountHint,
+                addedCountHint = addedCountHint,
+                selStart = selStart,
+                selEnd = selEnd
+            )
+        }
+    }
+
+    /**
+     * Updates active field/recipient context when window content changes (e.g., switching chat header
+     * or editing recipient chips inside compose) without splitting benign enrichment.
+     */
+    fun onAccessibilityContextUpdated(
+        context: Context,
+        packageName: String,
+        fieldKey: String,
+        windowId: Int,
+        fieldHint: String? = null,
+        fieldLabel: String? = null,
+        fieldClassification: CaptureDiagnostics.FieldClassification = CaptureDiagnostics.FieldClassification.UNKNOWN,
+        fieldConfidence: Float = 0.8f,
+        viewIdName: String? = null,
+        inputType: Int = 0,
+        fieldIdentityStatus: CaptureDiagnostics.FieldIdentityStatus? = null,
+        detectionSource: CaptureDiagnostics.ContextDetectionSource? = null,
+        recipientContext: RecipientContext = RecipientContext.UNKNOWN
+    ) {
+        if (isIncognitoImeActive || !isRecordingEnabledForPackage(context, packageName)) return
+        val now = System.currentTimeMillis()
+        synchronized(engineLock) {
+            if (!isRecordingActive || !isAccessibilitySessionActive || isCurrentSessionPassword) return
+            if (currentPackage != packageName) return
+
+            val isRecipientSwitch = isConversationRecipientSwitchLocked(
+                existingRecipient = currentRecipientContext,
+                incomingRecipient = recipientContext,
+                existingFieldType = currentFieldContext?.fieldType,
+                incomingFieldType = fieldClassification
+            )
+            if (isRecipientSwitch && charCounter > 0) {
+                pendingSnapshotJob?.cancel()
+                pendingSnapshotJob = null
+                flushPendingVersion(context)
+                commitSnapshotRow(context)
+                val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                    STATUS_SENT
+                } else {
+                    STATUS_LEFT_FIELD
+                }
+                closeSession(context, status)
+                startAccessibilitySessionLocked(
+                    context = context,
+                    packageName = packageName,
+                    fieldKey = fieldKey,
+                    initialFieldText = "",
+                    selStart = 0,
+                    now = now,
+                    fieldHint = fieldHint,
+                    fieldLabel = fieldLabel,
+                    fieldClassification = fieldClassification,
+                    fieldConfidence = fieldConfidence,
+                    viewIdName = viewIdName,
+                    inputType = inputType,
+                    fieldIdentityStatus = fieldIdentityStatus,
+                    detectionSource = detectionSource,
+                    recipientContext = recipientContext,
+                    windowId = windowId
+                )
+                return
+            }
+
+            updateAccessibilityContextLocked(
+                packageName = packageName,
+                context = context,
+                fieldHint = fieldHint,
+                fieldLabel = fieldLabel,
+                fieldClassification = fieldClassification,
+                fieldConfidence = fieldConfidence,
+                viewIdName = viewIdName,
+                inputType = inputType,
+                fieldIdentityStatus = fieldIdentityStatus,
+                detectionSource = detectionSource,
+                fieldKey = fieldKey,
+                now = now
+            )
+            updateRecipientContextOnAttachLocked(recipientContext, windowId, now)
+        }
+    }
+
+    private fun isConversationRecipientSwitchLocked(
+        existingRecipient: RecipientContext,
+        incomingRecipient: RecipientContext,
+        existingFieldType: CaptureDiagnostics.FieldClassification?,
+        incomingFieldType: CaptureDiagnostics.FieldClassification
+    ): Boolean {
+        if (!existingRecipient.isKnown || !incomingRecipient.isKnown) return false
+        val emailComposeRoles = setOf(
+            CaptureDiagnostics.FieldClassification.EMAIL_RECIPIENT_TO,
+            CaptureDiagnostics.FieldClassification.EMAIL_RECIPIENT_CC,
+            CaptureDiagnostics.FieldClassification.EMAIL_RECIPIENT_BCC,
+            CaptureDiagnostics.FieldClassification.EMAIL_SUBJECT,
+            CaptureDiagnostics.FieldClassification.EMAIL_BODY
+        )
+        // Inside an email compose window, adding/editing recipients updates the same compose draft
+        if (existingFieldType in emailComposeRoles || incomingFieldType in emailComposeRoles) {
+            return false
+        }
+        return existingRecipient.identitySignature() != incomingRecipient.identitySignature()
+    }
+
+    private fun updateRecipientContextOnAttachLocked(
+        incomingRecipient: RecipientContext,
+        windowId: Int,
+        now: Long
+    ) {
+        if (incomingRecipient.isKnown) {
+            currentRecipientContext = if (incomingRecipient.lastVerifiedAt > 0L) {
+                incomingRecipient
+            } else {
+                incomingRecipient.copy(lastVerifiedAt = now)
+            }
+            if (windowId != -1) {
+                currentWindowId = windowId
+            }
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                    eventType = "recipient_context_updated",
+                    sessionId = currentLifecycleId,
+                    timestamp = now,
+                    captureConfidence = currentCaptureConfidence,
+                    detail = "hasRecipient=true type=${currentRecipientContext.recipientType.name} conf=${currentRecipientContext.confidence.name} src=${currentRecipientContext.source.name}"
+                )
+            )
+        } else if (currentRecipientContext.isKnown && windowId != -1 && currentWindowId != -1 && windowId != currentWindowId) {
+            // Window changed and no recipient is exposed in the new window -> invalidate stale recipient
+            currentRecipientContext = RecipientContext.UNKNOWN
+            currentWindowId = windowId
+        } else if (currentRecipientContext.isKnown && currentRecipientContext.source != RecipientSource.CACHED_VERIFIED) {
+            // Preserve valid session context across typing events in the same window/field
+            currentRecipientContext = currentRecipientContext.copy(source = RecipientSource.CACHED_VERIFIED)
+        }
+    }
+
+    private fun resolveCombinedFieldTypeLocked(
+        accType: CaptureDiagnostics.FieldClassification,
+        imeType: CaptureDiagnostics.FieldClassification,
+        pkg: String
+    ): CaptureDiagnostics.FieldClassification {
+        val specificAccTypes = setOf(
+            CaptureDiagnostics.FieldClassification.URL,
+            CaptureDiagnostics.FieldClassification.WEBSITE_SEARCH,
+            CaptureDiagnostics.FieldClassification.EMAIL_RECIPIENT_TO,
+            CaptureDiagnostics.FieldClassification.EMAIL_RECIPIENT_CC,
+            CaptureDiagnostics.FieldClassification.EMAIL_RECIPIENT_BCC,
+            CaptureDiagnostics.FieldClassification.EMAIL_SUBJECT,
+            CaptureDiagnostics.FieldClassification.EMAIL_BODY,
+            CaptureDiagnostics.FieldClassification.DM_COMPOSER,
+            CaptureDiagnostics.FieldClassification.MESSAGE_COMPOSER,
+            CaptureDiagnostics.FieldClassification.COMMENT_INPUT,
+            CaptureDiagnostics.FieldClassification.SEARCH,
+            CaptureDiagnostics.FieldClassification.NUMBER
+        )
+        return when {
+            accType in specificAccTypes -> accType
+            imeType in specificAccTypes -> imeType
+            accType != CaptureDiagnostics.FieldClassification.UNKNOWN -> accType
+            imeType != CaptureDiagnostics.FieldClassification.UNKNOWN -> imeType
+            else -> CaptureDiagnostics.FieldClassification.UNKNOWN
+        }
+    }
+
+    private fun updateAccessibilityContextLocked(
+        packageName: String,
+        context: Context,
+        fieldHint: String?,
+        fieldLabel: String?,
+        fieldClassification: CaptureDiagnostics.FieldClassification,
+        fieldConfidence: Float,
+        viewIdName: String? = null,
+        inputType: Int = 0,
+        fieldIdentityStatus: CaptureDiagnostics.FieldIdentityStatus? = null,
+        detectionSource: CaptureDiagnostics.ContextDetectionSource? = null,
+        fieldKey: String? = null,
+        now: Long = System.currentTimeMillis()
+    ) {
+        val existing = currentFieldContext
+        val label = currentAppLabel.ifEmpty { resolveAppLabel(context, packageName) }
+        val imeMeta = currentImeMetadata
+        val imeClass = if (imeMeta != null) {
+            InputContextExtractor.classifyFromMetadata(
+                packageName = imeMeta.packageName.ifBlank { packageName },
+                inputType = imeMeta.inputType,
+                imeOptions = imeMeta.imeOptions,
+                isMultiLine = imeMeta.isMultiLine,
+                className = null,
+                viewIdName = imeMeta.fieldName,
+                hintText = imeMeta.hintText,
+                labelText = imeMeta.label
+            ).first
         } else {
-            val config = Config.newInstance(context)
-            if (!config.recordInputHistory || config.blockedHistoryPackages.contains(newPackage)) {
-                IhDebug.log("onStartInput_blocked_or_disabled", now, pkg = newPackage)
-                stopRecording()
-                return
-            }
+            existing?.fieldType ?: CaptureDiagnostics.FieldClassification.UNKNOWN
         }
 
-        // Sub-phase 3.6 item 1: Incognito flag (IME_FLAG_NO_PERSONALIZED_LEARNING)
-        val isIncognito = attribute != null && ((attribute.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0)
-        if (isIncognito) {
-            IhDebug.log("onStartInput_incognito_skipped", now, pkg = newPackage)
-            stopRecording()
-            return
+        val resolvedType = resolveCombinedFieldTypeLocked(fieldClassification, imeClass, packageName)
+        val resolvedConf = maxOf(existing?.contextConfidence ?: 0f, fieldConfidence)
+        val resolvedSource = detectionSource ?: when {
+            imeMeta != null && existing?.detectionSource != CaptureDiagnostics.ContextDetectionSource.UNKNOWN ->
+                CaptureDiagnostics.ContextDetectionSource.COMBINED
+            imeMeta != null -> CaptureDiagnostics.ContextDetectionSource.COMBINED
+            else -> CaptureDiagnostics.ContextDetectionSource.ACCESSIBILITY
+        }
+        val resolvedStatus = fieldIdentityStatus ?: when {
+            resolvedType == CaptureDiagnostics.FieldClassification.UNKNOWN || resolvedConf < 0.30f ->
+                CaptureDiagnostics.FieldIdentityStatus.UNAVAILABLE
+            resolvedConf >= 0.80f -> CaptureDiagnostics.FieldIdentityStatus.VERIFIED
+            resolvedConf >= 0.55f -> CaptureDiagnostics.FieldIdentityStatus.PARTIAL
+            else -> CaptureDiagnostics.FieldIdentityStatus.UNCERTAIN
         }
 
-        // 3. Check if target field is password variation or sensitive (OTP / Card / Sensitive)
-        if (isPasswordInputType(inputType) || isSensitiveField(attribute)) {
-            IhDebug.log("onStartInput_sensitive_skipped", now, pkg = newPackage)
-            stopRecording()
-            return
-        }
+        currentFieldContext = CaptureDiagnostics.FieldContext(
+            packageName = packageName,
+            appLabel = label,
+            fieldLabel = fieldLabel ?: existing?.fieldLabel ?: imeMeta?.label,
+            fieldHint = fieldHint ?: existing?.fieldHint ?: imeMeta?.hintText,
+            fieldType = resolvedType,
+            viewIdName = viewIdName ?: existing?.viewIdName ?: imeMeta?.fieldName,
+            sessionId = currentLifecycleId,
+            contextConfidence = resolvedConf,
+            inputType = if (inputType != 0) inputType else (existing?.inputType ?: imeMeta?.inputType ?: 0),
+            detectionSource = resolvedSource,
+            lastConfirmedTimestamp = now,
+            identityStatus = resolvedStatus,
+            fieldKey = fieldKey ?: existing?.fieldKey
+        )
+        currentCaptureConfidence = maxOf(currentCaptureConfidence, fieldConfidence)
+    }
 
-        // 4. Open a fresh session scoped to the target field & app
+    private fun startAccessibilitySessionLocked(
+        context: Context,
+        packageName: String,
+        fieldKey: String,
+        initialFieldText: String,
+        selStart: Int,
+        now: Long,
+        fieldHint: String? = null,
+        fieldLabel: String? = null,
+        fieldClassification: CaptureDiagnostics.FieldClassification = CaptureDiagnostics.FieldClassification.UNKNOWN,
+        fieldConfidence: Float = 0.85f,
+        viewIdName: String? = null,
+        inputType: Int = 0,
+        fieldIdentityStatus: CaptureDiagnostics.FieldIdentityStatus? = null,
+        detectionSource: CaptureDiagnostics.ContextDetectionSource? = null,
+        recipientContext: RecipientContext = RecipientContext.UNKNOWN,
+        windowId: Int = -1
+    ) {
+        val compositeKey = "(null,$packageName,$fieldKey)"
+        val cachedLifecycle = fieldLifecycleCache[compositeKey]
+        val shouldReuseCachedLifecycle = cachedLifecycle != null &&
+            !cachedLifecycle.isPasswordEntry &&
+            isDraftOrEditableLifecycleMatch(cachedLifecycle.status, cachedLifecycle.lastText, initialFieldText)
+
         isRecordingActive = true
-        currentPackage = newPackage
-        currentAppLabel = resolveAppLabel(context, newPackage)
-        sessionStartTimestamp = now
-        sessionFieldKey = newFieldKey
+        isAccessibilitySessionActive = true
+        accessibilityConfirmedForSession = true
+        accessibilityTextConfirmedInSession = false
+        pendingSuppressedImeEdits.clear()
+        pendingImeWatchdogJob?.cancel()
+        pendingImeWatchdogJob = null
+        lastAccessibilityStartAtMs = now
+        currentAccessibilityFieldKey = fieldKey
+        isAccessibilityFieldUnexposed = false
+        isCurrentTextUncertain = false
+        currentCaptureConfidence = maxOf(0.9f, fieldConfidence)
+        lastObservedAccessibilityText = initialFieldText
+        activeImeFieldKey = null
+        currentPackage = packageName
+        currentAppLabel = resolveAppLabel(context, packageName)
+        currentUserId = null
+        currentAttributionConfidence = 0.98f
+        currentAttributionEvidence = encodeEvidence(listOf("accessibility_service"))
+        currentFieldFingerprint = fieldKey
+        isCurrentSessionPassword = false
+        currentVaultEntryId = null
+        currentWindowId = windowId
+        currentRecipientContext = if (recipientContext.isKnown) {
+            if (recipientContext.lastVerifiedAt > 0L) recipientContext else recipientContext.copy(lastVerifiedAt = now)
+        } else {
+            RecipientContext.UNKNOWN
+        }
+
+        val isRetryWindow = lastTerminalNormalizedText != null && (now - lastTerminalTimestamp <= 30_000L)
+        mergedFromSessionId = 0L
+        mergedPrefixText = ""
+
+        var startTsToUse = now
+        var rowIdToUse = 0L
+
+        if (shouldReuseCachedLifecycle) {
+            currentLifecycleId = cachedLifecycle!!.lifecycleId
+            rowIdToUse = cachedLifecycle.rowId
+            startTsToUse = cachedLifecycle.startTimestamp
+            lastTerminalNormalizedText = null
+            lastTerminalRowId = null
+            lastTerminalTimestamp = 0L
+        } else if (isRetryWindow && (compositeKey == lastClosedSessionKey || packageName == lastClosedSessionPackage())) {
+            // Keep existing retry chaining lifecycle
+        } else {
+            currentLifecycleId = java.util.UUID.randomUUID().toString()
+            lastTerminalNormalizedText = null
+            lastTerminalRowId = null
+            lastTerminalTimestamp = 0L
+        }
+
+        val imeMeta = currentImeMetadata?.takeIf { it.packageName.isBlank() || it.packageName == packageName }
+        val resolvedSource = detectionSource ?: if (imeMeta != null) {
+            CaptureDiagnostics.ContextDetectionSource.COMBINED
+        } else {
+            CaptureDiagnostics.ContextDetectionSource.ACCESSIBILITY
+        }
+        val resolvedStatus = fieldIdentityStatus ?: when {
+            fieldClassification == CaptureDiagnostics.FieldClassification.UNKNOWN || fieldConfidence < 0.30f ->
+                CaptureDiagnostics.FieldIdentityStatus.UNAVAILABLE
+            fieldConfidence >= 0.80f -> CaptureDiagnostics.FieldIdentityStatus.VERIFIED
+            fieldConfidence >= 0.55f -> CaptureDiagnostics.FieldIdentityStatus.PARTIAL
+            else -> CaptureDiagnostics.FieldIdentityStatus.UNCERTAIN
+        }
+
+        currentFieldContext = CaptureDiagnostics.FieldContext(
+            packageName = packageName,
+            appLabel = currentAppLabel,
+            fieldLabel = fieldLabel ?: imeMeta?.label,
+            fieldHint = fieldHint ?: imeMeta?.hintText,
+            fieldType = fieldClassification,
+            viewIdName = viewIdName ?: imeMeta?.fieldName,
+            sessionId = currentLifecycleId,
+            contextConfidence = fieldConfidence,
+            inputType = if (inputType != 0) inputType else (imeMeta?.inputType ?: 0),
+            detectionSource = resolvedSource,
+            lastConfirmedTimestamp = now,
+            identityStatus = resolvedStatus,
+            fieldKey = fieldKey
+        )
+
+        activeSessionToken++
+        lastVersionAt = now
+        lastVersionText = initialFieldText
+        currentCheckpointRowId = rowIdToUse
+        currentSessionRowId = rowIdToUse
+        sessionStartTimestamp = startTsToUse
+        sessionFieldKey = compositeKey
         isSessionPaused = false
         liveState = LiveState.ACTIVE
         lastActionWasSubmit = false
@@ -350,35 +2309,380 @@ object InputHistoryRecordingEngine {
         lastKeystrokeTimestamp = 0L
         lastCheckpointKeystrokeCount = 0
         lastCheckpointTimestamp = 0L
-        currentSessionRowId = 0L
         persistedDeletionsCount = 0
+        needsDeletionResync = false
         isSequentialDeletion = false
         sawSelectionDelete = false
+        hadFullSelectionBeforeClear = false
         composingText = ""
 
-        // Sub-phase 3.3.a: Initial text snapshot
-        val initialStr = initialFieldText ?: ""
-        initialText = initialStr
+        initialText = initialFieldText
         liveCharIndices.clear()
         pendingDeletions.clear()
 
-        if (initialStr.isNotEmpty()) {
-            workingBuffer = StringBuilder(initialStr)
-            charCounter = initialStr.length
-            for (i in 0 until initialStr.length) {
+        workingBuffer = StringBuilder(initialFieldText)
+        charCounter = initialFieldText.length
+        for (i in 0 until initialFieldText.length) {
+            liveCharIndices.add(i)
+        }
+        cursorPosition = if (selStart >= 0) selStart.coerceIn(0, initialFieldText.length) else initialFieldText.length
+
+        CaptureDiagnostics.record(
+            CaptureDiagnostics.CaptureDiagnosticEvent(
+                source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                eventType = "accessibility_session_started",
+                sessionId = currentLifecycleId,
+                timestamp = now,
+                contextTransition = "pkg=$packageName fieldType=${fieldClassification.name} hasRecipient=${currentRecipientContext.isKnown}",
+                captureConfidence = currentCaptureConfidence
+            )
+        )
+    }
+
+    data class TextEditDelta(
+        val editStartLive: Int,
+        val removedText: String,
+        val addedText: String
+    )
+
+    internal fun computeMinimalEdit(
+        prev: String,
+        next: String,
+        beforeHint: String? = null,
+        fromIndexHint: Int = -1,
+        removedCountHint: Int = -1,
+        addedCountHint: Int = -1
+    ): TextEditDelta {
+        if (fromIndexHint >= 0 && removedCountHint >= 0 && addedCountHint >= 0 &&
+            fromIndexHint + removedCountHint <= prev.length &&
+            fromIndexHint + addedCountHint <= next.length
+        ) {
+            val candidateAdded = next.substring(fromIndexHint, fromIndexHint + addedCountHint)
+            val reconstructed = buildString(prev.length - removedCountHint + addedCountHint) {
+                append(prev, 0, fromIndexHint)
+                append(candidateAdded)
+                append(prev, fromIndexHint + removedCountHint, prev.length)
+            }
+            if (reconstructed == next && (beforeHint == null || beforeHint == prev)) {
+                return TextEditDelta(
+                    editStartLive = fromIndexHint,
+                    removedText = prev.substring(fromIndexHint, fromIndexHint + removedCountHint),
+                    addedText = candidateAdded
+                )
+            }
+        }
+
+        val minLen = minOf(prev.length, next.length)
+        var prefix = 0
+        while (prefix < minLen && prev[prefix] == next[prefix]) {
+            prefix++
+        }
+
+        var prevEnd = prev.length
+        var nextEnd = next.length
+        while (prevEnd > prefix && nextEnd > prefix && prev[prevEnd - 1] == next[nextEnd - 1]) {
+            prevEnd--
+            nextEnd--
+        }
+
+        // If BOTH removal and insertion occurred inside the same single word token without hints,
+        // expand cleanly to the containing word boundaries so replacements (e.g., "teh" -> "the ",
+        // "apple" -> "orange") are not fractured into unrelated inner-letter substrings.
+        val rawRemovedLen = prevEnd - prefix
+        val rawAddedLen = nextEnd - prefix
+        if (rawRemovedLen > 0 && rawAddedLen > 0) {
+            val splitMidWordLeft = prefix > 0 && Character.isLetterOrDigit(prev[prefix - 1])
+            val splitMidWordRight = prevEnd < prev.length && Character.isLetterOrDigit(prev[prevEnd])
+            if ((splitMidWordLeft && (rawRemovedLen >= 2 || splitMidWordRight)) || splitMidWordRight) {
+                var expandedStart = prefix
+                while (expandedStart > 0 && Character.isLetterOrDigit(prev[expandedStart - 1])) {
+                    expandedStart--
+                }
+                var expandedPrevEnd = prevEnd
+                while (expandedPrevEnd < prev.length && Character.isLetterOrDigit(prev[expandedPrevEnd])) {
+                    expandedPrevEnd++
+                }
+                var expandedNextEnd = nextEnd
+                while (expandedNextEnd < next.length && Character.isLetterOrDigit(next[expandedNextEnd])) {
+                    expandedNextEnd++
+                }
+                val expandedRem = prev.substring(expandedStart, expandedPrevEnd)
+                val expandedAdd = next.substring(expandedStart, expandedNextEnd)
+                if (!expandedRem.any { it.isWhitespace() } && !expandedAdd.any { it.isWhitespace() }) {
+                    return TextEditDelta(
+                        editStartLive = expandedStart,
+                        removedText = expandedRem,
+                        addedText = expandedAdd
+                    )
+                }
+            }
+        }
+
+        return TextEditDelta(
+            editStartLive = prefix,
+            removedText = prev.substring(prefix, prevEnd),
+            addedText = next.substring(prefix, nextEnd)
+        )
+    }
+
+    private fun applyAccessibilityDiffLocked(
+        context: Context,
+        newText: String,
+        beforeTextHint: String?,
+        fromIndexHint: Int,
+        removedCountHint: Int,
+        addedCountHint: Int,
+        selStart: Int,
+        selEnd: Int
+    ) {
+        val prevLive = getLiveShadowTextLocked()
+        if (prevLive == newText) return
+
+        val now = System.currentTimeMillis()
+        val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
+
+        // Handle full field clear (e.g., user sent message vs selected all & deleted)
+        if (newText.isEmpty() && prevLive.isNotEmpty()) {
+            val recentSubmit = lastActionWasSubmit || (lastActionTimestamp > 0 && now - lastActionTimestamp <= 1500L)
+            val likelyUserClear = hadFullSelectionBeforeClear || (prevLive.length <= 2 && isSequentialDeletion)
+            hadFullSelectionBeforeClear = false
+
+            if (recentSubmit || !likelyUserClear) {
+                closeSession(context, STATUS_SENT)
+                return
+            } else {
+                // Record remaining characters as deleted, then close as DISCARDED
+                if (liveCharIndices.isNotEmpty()) {
+                    val removedBufIndices = ArrayList(liveCharIndices)
+                    liveCharIndices.clear()
+                    recordContiguousDeletionsLocked(buf, removedBufIndices, now)
+                }
+                charCounter = 0
+                cursorPosition = 0
+                closeSession(context, STATUS_DISCARDED)
+                return
+            }
+        }
+
+        val delta = computeMinimalEdit(
+            prev = prevLive,
+            next = newText,
+            beforeHint = beforeTextHint,
+            fromIndexHint = fromIndexHint,
+            removedCountHint = removedCountHint,
+            addedCountHint = addedCountHint
+        )
+
+        cancelPendingEmpty()
+        lastKeystrokeTimestamp = now
+        lastActionWasSubmit = false
+        hadFullSelectionBeforeClear = false
+
+        // Guard against massive unrelated full-field jumps with no verified hint:
+        // preserve clean buffer rather than polluting deletion history with bogus fragments.
+        val hasExactHint = fromIndexHint >= 0 && removedCountHint >= 0 && addedCountHint >= 0
+        val isLargeAmbiguousJump = !hasExactHint &&
+            prevLive.length >= 8 &&
+            newText.length >= 8 &&
+            delta.removedText.length > (prevLive.length * 0.75) &&
+            delta.addedText.length > (newText.length * 0.75)
+
+        if (isLargeAmbiguousJump) {
+            saveCheckpoint(context, STATUS_DRAFT)
+            buf.clear()
+            buf.append(newText)
+            liveCharIndices.clear()
+            for (i in 0 until newText.length) {
                 liveCharIndices.add(i)
             }
-            cursorPosition = initialStr.length
+            pendingDeletions.clear()
+            if (persistedDeletionsCount > 0) {
+                persistedDeletionsCount = 0
+                needsDeletionResync = true
+            }
+            charCounter = newText.length
+            cursorPosition = buf.length
+            isCurrentTextUncertain = true
+            currentCaptureConfidence = minOf(currentCaptureConfidence, 0.6f)
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                    eventType = "accessibility_ambiguous_jump",
+                    sessionId = currentLifecycleId,
+                    timestamp = now,
+                    reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.RESET_AMBIGUOUS_DRIFT,
+                    failureCategory = CaptureDiagnostics.FailureCategory.RECONCILIATION_FAILURE,
+                    captureConfidence = currentCaptureConfidence
+                )
+            )
+            checkAndCommitVersion(context, true)
+            return
+        }
+
+        // 1. Apply removal non-destructively (keep chars in workingBuffer, remove from liveCharIndices)
+        val removedLen = delta.removedText.length
+        if (removedLen > 0 && delta.editStartLive in 0 until liveCharIndices.size) {
+            val safeRemoveCount = removedLen.coerceAtMost(liveCharIndices.size - delta.editStartLive)
+            val removedBufIndices = ArrayList<Int>(safeRemoveCount)
+            for (i in 0 until safeRemoveCount) {
+                removedBufIndices.add(liveCharIndices.removeAt(delta.editStartLive))
+            }
+            recordContiguousDeletionsLocked(buf, removedBufIndices, now)
+            charCounter = liveCharIndices.size
+            isSequentialDeletion = (delta.addedText.isEmpty() && safeRemoveCount <= 2)
+            sawSelectionDelete = (delta.addedText.isEmpty() && safeRemoveCount > 2)
+        } else if (delta.addedText.isNotEmpty()) {
+            isSequentialDeletion = false
+            sawSelectionDelete = false
+        }
+
+        // 2. Apply insertion at exact buffer position corresponding to editStartLive
+        if (delta.addedText.isNotEmpty()) {
+            val insertBufPos = if (delta.editStartLive < liveCharIndices.size) {
+                liveCharIndices[delta.editStartLive]
+            } else {
+                buf.length
+            }
+            val addedLen = delta.addedText.length
+            if (insertBufPos >= buf.length) {
+                buf.append(delta.addedText)
+            } else {
+                buf.insert(insertBufPos, delta.addedText)
+                for (i in 0 until liveCharIndices.size) {
+                    if (liveCharIndices[i] >= insertBufPos) {
+                        liveCharIndices[i] += addedLen
+                    }
+                }
+                shiftDeletionsForInsertLocked(insertBufPos, addedLen)
+            }
+            for (i in 0 until addedLen) {
+                liveCharIndices.add(delta.editStartLive + i, insertBufPos + i)
+            }
+            charCounter = liveCharIndices.size
+            isSequentialDeletion = false
+            sawSelectionDelete = false
         } else {
-            workingBuffer = StringBuilder()
-            charCounter = 0
-            cursorPosition = 0
+            charCounter = liveCharIndices.size
+        }
+
+        val liveCursorTarget = if (selStart >= 0 && selStart == selEnd) {
+            selStart
+        } else {
+            delta.editStartLive + delta.addedText.length
+        }
+        cursorPosition = mapLiveIndexToBufferIndexLocked(liveCursorTarget)
+
+        CaptureDiagnostics.record(
+            CaptureDiagnostics.CaptureDiagnosticEvent(
+                source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                eventType = "accessibility_diff_applied",
+                sessionId = currentLifecycleId,
+                timestamp = now,
+                reconciliationOutcome = CaptureDiagnostics.ReconciliationOutcome.RECONCILED_EDIT,
+                captureConfidence = currentCaptureConfidence,
+                detail = "removed=$removedLen added=${delta.addedText.length}"
+            )
+        )
+
+        if ((charCounter - lastCheckpointKeystrokeCount >= CHECKPOINT_KEYSTROKE_INTERVAL) ||
+            (lastCheckpointTimestamp > 0 && now - lastCheckpointTimestamp >= CHECKPOINT_INTERVAL_MS)
+        ) {
+            saveCheckpoint(context, STATUS_DRAFT)
+        }
+
+        val isWordBoundary = delta.addedText.any { it == ' ' || it in ".,!?;:\n\t\r" } ||
+            delta.addedText.any { Character.isSurrogate(it) } ||
+            delta.removedText.length > 1
+        checkAndCommitVersion(context, isWordBoundary)
+    }
+
+    private fun recordContiguousDeletionsLocked(
+        buf: StringBuilder,
+        removedBufIndices: List<Int>,
+        deletedAt: Long
+    ) {
+        if (removedBufIndices.isEmpty()) return
+        var runStart = removedBufIndices[0]
+        var prev = removedBufIndices[0]
+        val runChars = StringBuilder()
+        buf.getOrNull(runStart)?.let { runChars.append(it) }
+
+        for (i in 1 until removedBufIndices.size) {
+            val idx = removedBufIndices[i]
+            if (idx == prev + 1) {
+                buf.getOrNull(idx)?.let { runChars.append(it) }
+                prev = idx
+            } else {
+                if (runChars.isNotEmpty()) {
+                    pendingDeletions.add(PendingDeletion(runChars.toString(), runStart, deletedAt))
+                }
+                runStart = idx
+                prev = idx
+                runChars.clear()
+                buf.getOrNull(idx)?.let { runChars.append(it) }
+            }
+        }
+        if (runChars.isNotEmpty()) {
+            pendingDeletions.add(PendingDeletion(runChars.toString(), runStart, deletedAt))
+        }
+    }
+
+    private fun shiftDeletionsForInsertLocked(insertPos: Int, insertLen: Int) {
+        if (insertLen <= 0 || pendingDeletions.isEmpty()) return
+        for (i in 0 until pendingDeletions.size) {
+            val d = pendingDeletions[i]
+            if (d.position >= insertPos) {
+                pendingDeletions[i] = d.copy(position = d.position + insertLen)
+                if (i < persistedDeletionsCount) {
+                    needsDeletionResync = true
+                }
+            }
+        }
+    }
+
+    private fun pruneMismatchedDeletionsLocked(buf: StringBuilder) {
+        if (pendingDeletions.isEmpty()) return
+        var removedAny = false
+        val iter = pendingDeletions.iterator()
+        while (iter.hasNext()) {
+            val del = iter.next()
+            val start = del.position
+            val end = start + del.char_or_word.length
+            if (del.char_or_word.isEmpty() || start < 0 || end > buf.length ||
+                !buf.regionMatches(start, del.char_or_word, 0, del.char_or_word.length, ignoreCase = false)
+            ) {
+                iter.remove()
+                removedAny = true
+            }
+        }
+        if (removedAny && persistedDeletionsCount > 0) {
+            persistedDeletionsCount = persistedDeletionsCount.coerceAtMost(pendingDeletions.size)
+            needsDeletionResync = true
+        }
+    }
+
+    private fun currentLiveCursorLocked(): Int {
+        val bufLen = workingBuffer?.length ?: 0
+        if (liveCharIndices.isEmpty()) return 0
+        if (cursorPosition >= bufLen) return liveCharIndices.size
+        return liveCharIndices.count { it < cursorPosition }
+    }
+
+    private fun mapLiveIndexToBufferIndexLocked(liveIndex: Int): Int {
+        val bufLen = workingBuffer?.length ?: 0
+        if (liveCharIndices.isEmpty()) return bufLen
+        return when {
+            liveIndex <= 0 -> liveCharIndices.first()
+            liveIndex >= liveCharIndices.size -> bufLen
+            else -> liveCharIndices[liveIndex]
         }
     }
 
     fun onCursorMoved(newPosition: Int) {
-        val maxLen = workingBuffer?.length ?: 0
-        cursorPosition = newPosition.coerceIn(0, maxLen)
+        synchronized(engineLock) {
+            cursorPosition = mapLiveIndexToBufferIndexLocked(newPosition)
+            recordAuditEvent("onCursorMoved", "<pos=$cursorPosition>")
+        }
     }
 
     fun cancelPendingEmpty() {
@@ -395,59 +2699,68 @@ object InputHistoryRecordingEngine {
      * and triggers periodic draft checkpoints (Sub-phase 3.5).
      */
     fun onKeystroke(text: String, context: Context? = null) {
-        if (!isRecordingActive || text.isEmpty()) return
-        cancelPendingEmpty()
+        synchronized(engineLock) {
+            if (!isRecordingActive || text.isEmpty()) return
+            cancelPendingEmpty()
 
-        lastKeystrokeTimestamp = System.currentTimeMillis()
-        lastActionWasSubmit = false
+            lastKeystrokeTimestamp = System.currentTimeMillis()
+            lastActionWasSubmit = false
 
-        val buf = workingBuffer ?: return
-        if (cursorPosition >= buf.length) {
-            for (ch in text) {
-                val pos = buf.length
-                buf.append(ch)
-                liveCharIndices.add(pos)
-                charCounter++
-                cursorPosition++
+            val buf = workingBuffer ?: return
+            if (cursorPosition >= buf.length) {
+                for (ch in text) {
+                    val pos = buf.length
+                    buf.append(ch)
+                    liveCharIndices.add(pos)
+                    charCounter++
+                    cursorPosition++
+                }
+            } else {
+                // Insertion at cursor in middle of text (3.3.b / Step 0.e)
+                val insertAt = cursorPosition.coerceIn(0, buf.length)
+                buf.insert(insertAt, text)
+                for (i in 0 until liveCharIndices.size) {
+                    if (liveCharIndices[i] >= insertAt) {
+                        liveCharIndices[i] += text.length
+                    }
+                }
+                shiftDeletionsForInsertLocked(insertAt, text.length)
+                for (i in 0 until text.length) {
+                    liveCharIndices.add(insertAt + i)
+                }
+                liveCharIndices.sort()
+                charCounter += text.length
+                cursorPosition = insertAt + text.length
             }
-        } else {
-            // Insertion at cursor in middle of text (3.3.b / Step 0.e)
-            buf.insert(cursorPosition, text)
-            for (i in 0 until liveCharIndices.size) {
-                if (liveCharIndices[i] >= cursorPosition) {
-                    liveCharIndices[i] += text.length
+            isSequentialDeletion = false
+            sawSelectionDelete = false
+
+            // Checkpoint periodic trigger (Sub-phase 3.5: every 30 chars or 5s)
+            if (context != null) {
+                val now = System.currentTimeMillis()
+                if ((charCounter - lastCheckpointKeystrokeCount >= CHECKPOINT_KEYSTROKE_INTERVAL) ||
+                    (lastCheckpointTimestamp > 0 && now - lastCheckpointTimestamp >= CHECKPOINT_INTERVAL_MS)
+                ) {
+                    saveCheckpoint(context, STATUS_DRAFT)
                 }
             }
-            for (i in 0 until text.length) {
-                liveCharIndices.add(cursorPosition + i)
-            }
-            liveCharIndices.sort()
-            charCounter += text.length
-            cursorPosition += text.length
-        }
-        isSequentialDeletion = false
-        sawSelectionDelete = false
 
-        // Checkpoint periodic trigger (Sub-phase 3.5: every 30 chars or 5s)
-        if (context != null) {
-            val now = System.currentTimeMillis()
-            if ((charCounter - lastCheckpointKeystrokeCount >= CHECKPOINT_KEYSTROKE_INTERVAL) ||
-                (lastCheckpointTimestamp > 0 && now - lastCheckpointTimestamp >= CHECKPOINT_INTERVAL_MS)
-            ) {
-                saveCheckpoint(context, STATUS_DRAFT)
+            if (!isCurrentSessionPassword) {
+                IhDebug.log(
+                    event = "onKeystroke",
+                    sessionId = sessionStartTimestamp,
+                    charCounter = charCounter,
+                    bufferLen = buf.length,
+                    liveIndicesSize = liveCharIndices.size,
+                    deletionsSize = pendingDeletions.size,
+                    pkg = currentPackage,
+                    extra = "appendLen=${text.length} cursorPos=$cursorPosition"
+                )
+                recordAuditEvent("onKeystroke", text)
             }
+            val isWordBoundary = text.any { it == ' ' || it in ".,!?;:\n\t\r" } || text.any { Character.isSurrogate(it) }
+            checkAndCommitVersion(context, isWordBoundary)
         }
-
-        IhDebug.log(
-            event = "onKeystroke",
-            sessionId = sessionStartTimestamp,
-            charCounter = charCounter,
-            bufferLen = buf.length,
-            liveIndicesSize = liveCharIndices.size,
-            deletionsSize = pendingDeletions.size,
-            pkg = currentPackage,
-            extra = "appendLen=${text.length} cursorPos=$cursorPosition"
-        )
     }
 
     fun onKeystroke(char: Char, context: Context? = null) {
@@ -461,107 +2774,148 @@ object InputHistoryRecordingEngine {
      * Respects cursor position for middle-of-text deletions.
      */
     fun onBackspace(context: Context) {
-        if (!isRecordingActive) return
-        cancelPendingEmpty()
+        synchronized(engineLock) {
+            if (!isRecordingActive) return
+            cancelPendingEmpty()
 
-        lastKeystrokeTimestamp = System.currentTimeMillis()
-        lastActionWasSubmit = false
+            lastKeystrokeTimestamp = System.currentTimeMillis()
+            lastActionWasSubmit = false
 
-        if (liveCharIndices.isNotEmpty()) {
-            val bufferPos = if (cursorPosition > 0 && cursorPosition <= (workingBuffer?.length ?: 0)) {
-                val target = cursorPosition - 1
-                val idxInList = liveCharIndices.indexOfLast { it <= target }
-                if (idxInList != -1) {
-                    liveCharIndices.removeAt(idxInList)
+            if (liveCharIndices.isNotEmpty()) {
+                val bufferPos = if (cursorPosition > 0 && cursorPosition <= (workingBuffer?.length ?: 0)) {
+                    val idxInList = liveCharIndices.indexOfLast { it < cursorPosition }
+                    if (idxInList != -1) {
+                        liveCharIndices.removeAt(idxInList)
+                    } else {
+                        liveCharIndices.removeAt(liveCharIndices.size - 1)
+                    }
                 } else {
                     liveCharIndices.removeAt(liveCharIndices.size - 1)
                 }
-            } else {
-                liveCharIndices.removeAt(liveCharIndices.size - 1)
-            }
 
-            val deletedChar = workingBuffer?.getOrNull(bufferPos)?.toString() ?: ""
-            if (charCounter > 0) {
-                charCounter--
-            }
-            if (cursorPosition > 0) {
-                cursorPosition--
-            }
-            isSequentialDeletion = true
+                val deletedChar = workingBuffer?.getOrNull(bufferPos)?.toString() ?: ""
+                if (charCounter > 0) {
+                    charCounter--
+                }
+                cursorPosition = bufferPos.coerceAtLeast(0)
+                isSequentialDeletion = true
 
-            pendingDeletions.add(
-                PendingDeletion(
-                    char_or_word = deletedChar,
-                    position = bufferPos,
-                    deleted_at = System.currentTimeMillis()
-                )
-            )
+                if (!isCurrentSessionPassword) {
+                    pendingDeletions.add(
+                        PendingDeletion(
+                            char_or_word = deletedChar,
+                            position = bufferPos,
+                            deleted_at = System.currentTimeMillis()
+                        )
+                    )
 
-            IhDebug.log(
-                event = "onBackspace",
-                sessionId = sessionStartTimestamp,
-                charCounter = charCounter,
-                bufferLen = workingBuffer?.length ?: 0,
-                liveIndicesSize = liveCharIndices.size,
-                deletionsSize = pendingDeletions.size,
-                pkg = currentPackage,
-                extra = "delPos=$bufferPos cursorPos=$cursorPosition"
-            )
+                    IhDebug.log(
+                        event = "onBackspace",
+                        sessionId = sessionStartTimestamp,
+                        charCounter = charCounter,
+                        bufferLen = workingBuffer?.length ?: 0,
+                        liveIndicesSize = liveCharIndices.size,
+                        deletionsSize = pendingDeletions.size,
+                        pkg = currentPackage,
+                        extra = "delPos=$bufferPos cursorPos=$cursorPosition"
+                    )
+                }
 
-            if (charCounter == 0) {
-                closeSession(context, STATUS_DISCARDED)
+                if (charCounter == 0) {
+                    closeSession(context, STATUS_DISCARDED)
+                }
+                if (!isCurrentSessionPassword) {
+                    recordAuditEvent("onBackspace", "<backspace>")
+                }
+                checkAndCommitVersion(context, false)
             }
         }
     }
 
     /**
      * Non-destructive multi-character / word deletion.
+     * Respects cursor position for middle-of-text deletions.
      */
     fun onWordDeleted(context: Context, count: Int) {
-        if (!isRecordingActive || liveCharIndices.isEmpty()) return
-        cancelPendingEmpty()
+        synchronized(engineLock) {
+            if (!isRecordingActive || liveCharIndices.isEmpty()) return
+            cancelPendingEmpty()
 
-        lastKeystrokeTimestamp = System.currentTimeMillis()
-        lastActionWasSubmit = false
+            lastKeystrokeTimestamp = System.currentTimeMillis()
+            lastActionWasSubmit = false
 
-        val numToDelete = count.coerceAtMost(liveCharIndices.size)
-        val deletedChars = StringBuilder()
-        var startPos = -1
+            val buf = workingBuffer ?: return
+            val numToDelete = count.coerceAtMost(liveCharIndices.size)
+            val deletedChars = StringBuilder()
+            var startPos = -1
 
-        for (i in 0 until numToDelete) {
-            val bufferPos = liveCharIndices.removeAt(liveCharIndices.size - 1)
-            val ch = workingBuffer?.getOrNull(bufferPos)
-            if (ch != null) {
-                deletedChars.insert(0, ch)
+            val isAtBufferEnd = cursorPosition >= buf.length || cursorPosition <= 0
+            if (isAtBufferEnd && cursorPosition >= buf.length) {
+                for (i in 0 until numToDelete) {
+                    val bufferPos = liveCharIndices.removeAt(liveCharIndices.size - 1)
+                    val ch = buf.getOrNull(bufferPos)
+                    if (ch != null) {
+                        deletedChars.insert(0, ch)
+                    }
+                    startPos = bufferPos
+                }
+            } else {
+                val liveIndicesBeforeCursor = liveCharIndices.indices.filter { liveCharIndices[it] < cursorPosition }
+                if (liveIndicesBeforeCursor.isNotEmpty()) {
+                    val countToDelete = numToDelete.coerceAtMost(liveIndicesBeforeCursor.size)
+                    val toRemoveFromList = liveIndicesBeforeCursor.takeLast(countToDelete)
+                    for (listIdx in toRemoveFromList.reversed()) {
+                        val bufferPos = liveCharIndices.removeAt(listIdx)
+                        val ch = buf.getOrNull(bufferPos)
+                        if (ch != null) {
+                            deletedChars.insert(0, ch)
+                        }
+                        startPos = bufferPos
+                    }
+                } else {
+                    for (i in 0 until numToDelete) {
+                        val bufferPos = liveCharIndices.removeAt(liveCharIndices.size - 1)
+                        val ch = buf.getOrNull(bufferPos)
+                        if (ch != null) {
+                            deletedChars.insert(0, ch)
+                        }
+                        startPos = bufferPos
+                    }
+                }
             }
-            startPos = bufferPos
-        }
 
-        if (deletedChars.isNotEmpty()) {
-            charCounter = (charCounter - numToDelete).coerceAtLeast(0)
-            cursorPosition = (cursorPosition - numToDelete).coerceAtLeast(0)
-            isSequentialDeletion = true
-            pendingDeletions.add(
-                PendingDeletion(
-                    char_or_word = deletedChars.toString(),
-                    position = startPos,
-                    deleted_at = System.currentTimeMillis()
-                )
-            )
+            if (deletedChars.isNotEmpty()) {
+                charCounter = (charCounter - numToDelete).coerceAtLeast(0)
+                cursorPosition = if (startPos >= 0) startPos else (cursorPosition - numToDelete).coerceAtLeast(0)
+                isSequentialDeletion = true
+                if (!isCurrentSessionPassword) {
+                    pendingDeletions.add(
+                        PendingDeletion(
+                            char_or_word = deletedChars.toString(),
+                            position = startPos,
+                            deleted_at = System.currentTimeMillis()
+                        )
+                    )
 
-            IhDebug.log(
-                event = "onWordDeleted",
-                sessionId = sessionStartTimestamp,
-                charCounter = charCounter,
-                bufferLen = workingBuffer?.length ?: 0,
-                liveIndicesSize = liveCharIndices.size,
-                deletionsSize = pendingDeletions.size,
-                pkg = currentPackage,
-                extra = "count=$count deletedLen=$numToDelete startPos=$startPos"
-            )
+                    IhDebug.log(
+                        event = "onWordDeleted",
+                        sessionId = sessionStartTimestamp,
+                        charCounter = charCounter,
+                        bufferLen = workingBuffer?.length ?: 0,
+                        liveIndicesSize = liveCharIndices.size,
+                        deletionsSize = pendingDeletions.size,
+                        pkg = currentPackage,
+                        extra = "count=$count deletedLen=$numToDelete startPos=$startPos"
+                    )
+                }
 
-            if (charCounter == 0) {
-                closeSession(context, STATUS_DISCARDED)
+                if (charCounter == 0) {
+                    closeSession(context, STATUS_DISCARDED)
+                }
+                if (!isCurrentSessionPassword) {
+                    recordAuditEvent("onWordDeleted", "<delete_word_count=$count>")
+                }
+                checkAndCommitVersion(context, true)
             }
         }
     }
@@ -571,53 +2925,57 @@ object InputHistoryRecordingEngine {
      * Delayed empty check (Step 0.d / 3.4.a): schedules pending empty check when field drops to zero.
      */
     fun onFieldOrSelectionUpdated(context: Context, inputConnection: InputConnection?) {
-        if (!isRecordingActive || charCounter == 0) return
+        synchronized(engineLock) {
+            if (!isRecordingActive || charCounter == 0) return
 
-        val textBefore = inputConnection?.getTextBeforeCursor(200, 0)
-        val textAfter = inputConnection?.getTextAfterCursor(200, 0)
-        val currentLength = (textBefore?.length ?: 0) + (textAfter?.length ?: 0)
+            val textBefore = inputConnection?.getTextBeforeCursor(200, 0)
+            val textAfter = inputConnection?.getTextAfterCursor(200, 0)
+            val currentLength = (textBefore?.length ?: 0) + (textAfter?.length ?: 0)
 
-        IhDebug.log(
-            event = "onFieldOrSelectionUpdated",
-            sessionId = sessionStartTimestamp,
-            charCounter = charCounter,
-            bufferLen = workingBuffer?.length ?: 0,
-            liveIndicesSize = liveCharIndices.size,
-            deletionsSize = pendingDeletions.size,
-            pkg = currentPackage,
-            extra = "currentFieldLen=$currentLength isSequentialDel=$isSequentialDeletion"
-        )
-
-        if (currentLength > charCounter && charCounter > 0) {
-            cancelPendingEmpty()
-            val diff = currentLength - charCounter
-            val inserted = textBefore?.takeLast(diff)?.toString() ?: ""
-            if (inserted.isNotEmpty()) {
-                onExternalInsert(context, inserted)
+            if (!isCurrentSessionPassword) {
+                IhDebug.log(
+                    event = "onFieldOrSelectionUpdated",
+                    sessionId = sessionStartTimestamp,
+                    charCounter = charCounter,
+                    bufferLen = workingBuffer?.length ?: 0,
+                    liveIndicesSize = liveCharIndices.size,
+                    deletionsSize = pendingDeletions.size,
+                    pkg = currentPackage,
+                    extra = "currentFieldLen=$currentLength isSequentialDel=$isSequentialDeletion"
+                )
             }
-        } else if (currentLength > 0) {
-            cancelPendingEmpty()
-            sawSelectionDelete = false
-        } else if (currentLength == 0 && charCounter > 0) {
-            if (lastActionWasSubmit) {
+
+            if (currentLength > charCounter && charCounter > 0) {
                 cancelPendingEmpty()
-                closeSession(context, STATUS_SENT)
-            } else if (emptyCheckDelayMs <= 0L) {
-                liveState = LiveState.PENDING_EMPTY
-                triggerPendingEmptyCheck(context)
-            } else {
-                // Step 0.d / Round 2 item 1: production path for delayed empty check
-                liveState = LiveState.PENDING_EMPTY
-                saveCheckpoint(context, STATUS_DRAFT)
-                pendingEmptyJob?.cancel()
-                pendingEmptyJob = scope.launch(ioDispatcher) {
-                    delay(emptyCheckDelayMs)
-                    withContext(mainDispatcher) {
-                        synchronized(engineLock) {
-                            if (!isRecordingActive || liveState != LiveState.PENDING_EMPTY || charCounter == 0) {
-                                return@withContext
+                val diff = currentLength - charCounter
+                val inserted = textBefore?.takeLast(diff)?.toString() ?: ""
+                if (inserted.isNotEmpty()) {
+                    onExternalInsert(context, inserted)
+                }
+            } else if (currentLength > 0) {
+                cancelPendingEmpty()
+                sawSelectionDelete = false
+            } else if (currentLength == 0 && charCounter > 0) {
+                if (lastActionWasSubmit) {
+                    cancelPendingEmpty()
+                    closeSession(context, STATUS_SENT)
+                } else if (emptyCheckDelayMs <= 0L) {
+                    liveState = LiveState.PENDING_EMPTY
+                    triggerPendingEmptyCheck(context)
+                } else {
+                    // Step 0.d / Round 2 item 1: production path for delayed empty check
+                    liveState = LiveState.PENDING_EMPTY
+                    saveCheckpoint(context, STATUS_DRAFT)
+                    pendingEmptyJob?.cancel()
+                    pendingEmptyJob = scope.launch(ioDispatcher) {
+                        delay(emptyCheckDelayMs)
+                        withContext(mainDispatcher) {
+                            synchronized(engineLock) {
+                                if (!isRecordingActive || liveState != LiveState.PENDING_EMPTY || charCounter == 0) {
+                                    return@withContext
+                                }
+                                triggerPendingEmptyCheck(context)
                             }
-                            triggerPendingEmptyCheck(context)
                         }
                     }
                 }
@@ -630,129 +2988,210 @@ object InputHistoryRecordingEngine {
      * Used for suggestion taps, space autocorrect, autocorrect reversal, double-space period, and Telex.
      */
     fun onReplaceBeforeCursor(context: Context, deleteCount: Int, newText: String) {
-        if (!isRecordingActive) return
-        cancelPendingEmpty()
+        synchronized(engineLock) {
+            if (!isRecordingActive) return
+            cancelPendingEmpty()
 
-        val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
-        val now = System.currentTimeMillis()
-        lastKeystrokeTimestamp = now
-        lastActionWasSubmit = false
+            val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
+            val now = System.currentTimeMillis()
+            lastKeystrokeTimestamp = now
+            lastActionWasSubmit = false
 
-        if (deleteCount > 0 && liveCharIndices.isNotEmpty()) {
-            val numToDelete = deleteCount.coerceAtMost(liveCharIndices.size)
-            val removedIndices = ArrayList<Int>()
-            repeat(numToDelete) {
-                removedIndices.add(liveCharIndices.removeAt(liveCharIndices.size - 1))
-            }
-            removedIndices.reverse()
+            val isAtBufferEnd = cursorPosition >= buf.length
+            if (isAtBufferEnd) {
+                if (deleteCount > 0 && liveCharIndices.isNotEmpty()) {
+                    val numToDelete = deleteCount.coerceAtMost(liveCharIndices.size)
+                    val removedIndices = ArrayList<Int>()
+                    repeat(numToDelete) {
+                        removedIndices.add(liveCharIndices.removeAt(liveCharIndices.size - 1))
+                    }
+                    removedIndices.reverse()
 
-            val deletedChars = StringBuilder()
-            for (idx in removedIndices) {
-                if (idx in 0 until buf.length) {
-                    deletedChars.append(buf[idx])
+                    if (!isCurrentSessionPassword) {
+                        recordContiguousDeletionsLocked(buf, removedIndices, now)
+                    }
+                    charCounter = (charCounter - numToDelete).coerceAtLeast(0)
+                    cursorPosition = (cursorPosition - numToDelete).coerceAtLeast(0)
+                }
+
+                if (newText.isNotEmpty()) {
+                    val insertStart = buf.length
+                    buf.append(newText)
+                    for (i in 0 until newText.length) {
+                        liveCharIndices.add(insertStart + i)
+                    }
+                    charCounter += newText.length
+                    cursorPosition = buf.length
+                }
+            } else {
+                var livePosBeforeCursor = liveCharIndices.count { it < cursorPosition }
+                if (deleteCount > 0 && livePosBeforeCursor > 0) {
+                    val numToDelete = deleteCount.coerceAtMost(livePosBeforeCursor)
+                    val startLiveIdx = livePosBeforeCursor - numToDelete
+                    val removedIndices = ArrayList<Int>(numToDelete)
+                    repeat(numToDelete) {
+                        removedIndices.add(liveCharIndices.removeAt(startLiveIdx))
+                    }
+                    if (!isCurrentSessionPassword) {
+                        recordContiguousDeletionsLocked(buf, removedIndices, now)
+                    }
+                    livePosBeforeCursor = startLiveIdx
+                    charCounter = (charCounter - numToDelete).coerceAtLeast(0)
+                }
+
+                if (newText.isNotEmpty()) {
+                    val insertPos = mapLiveIndexToBufferIndexLocked(livePosBeforeCursor)
+                    if (insertPos >= buf.length) {
+                        buf.append(newText)
+                        for (i in 0 until newText.length) {
+                            liveCharIndices.add(livePosBeforeCursor + i, insertPos + i)
+                        }
+                    } else {
+                        buf.insert(insertPos, newText)
+                        for (i in 0 until liveCharIndices.size) {
+                            if (liveCharIndices[i] >= insertPos) {
+                                liveCharIndices[i] += newText.length
+                            }
+                        }
+                        shiftDeletionsForInsertLocked(insertPos, newText.length)
+                        for (i in 0 until newText.length) {
+                            liveCharIndices.add(livePosBeforeCursor + i, insertPos + i)
+                        }
+                    }
+                    charCounter += newText.length
+                    cursorPosition = insertPos + newText.length
+                } else {
+                    cursorPosition = mapLiveIndexToBufferIndexLocked(livePosBeforeCursor)
                 }
             }
-            val startPos = removedIndices.firstOrNull() ?: (buf.length - numToDelete).coerceAtLeast(0)
-            pendingDeletions.add(
-                PendingDeletion(
-                    char_or_word = deletedChars.toString(),
-                    position = startPos,
-                    deleted_at = now
+            sawSelectionDelete = false
+
+            if (!isCurrentSessionPassword) {
+                IhDebug.log(
+                    event = "onReplaceBeforeCursor",
+                    sessionId = sessionStartTimestamp,
+                    charCounter = charCounter,
+                    bufferLen = buf.length,
+                    liveIndicesSize = liveCharIndices.size,
+                    deletionsSize = pendingDeletions.size,
+                    pkg = currentPackage,
+                    extra = "deleteCount=$deleteCount newTextLen=${newText.length}"
                 )
-            )
-            charCounter = (charCounter - numToDelete).coerceAtLeast(0)
-            cursorPosition = (cursorPosition - numToDelete).coerceAtLeast(0)
-        }
-
-        if (newText.isNotEmpty()) {
-            val insertStart = buf.length
-            buf.append(newText)
-            for (i in 0 until newText.length) {
-                liveCharIndices.add(insertStart + i)
+                recordAuditEvent("onReplaceBeforeCursor", "<delete=$deleteCount,insert='$newText'>")
             }
-            charCounter += newText.length
-            cursorPosition = buf.length
+            checkAndCommitVersion(context, true)
         }
-        sawSelectionDelete = false
-
-        IhDebug.log(
-            event = "onReplaceBeforeCursor",
-            sessionId = sessionStartTimestamp,
-            charCounter = charCounter,
-            bufferLen = buf.length,
-            liveIndicesSize = liveCharIndices.size,
-            deletionsSize = pendingDeletions.size,
-            pkg = currentPackage,
-            extra = "deleteCount=$deleteCount newTextLen=${newText.length}"
-        )
     }
 
     /**
      * Reports that a highlighted selection of `deletedLength` was replaced with `newText` (or deleted if newText is empty).
      */
     fun onSelectionReplaced(context: Context, deletedLength: Int, newText: String) {
-        if (!isRecordingActive) return
-        cancelPendingEmpty()
+        synchronized(engineLock) {
+            if (!isRecordingActive) return
+            cancelPendingEmpty()
 
-        val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
-        val now = System.currentTimeMillis()
-        sawSelectionDelete = true
-        lastKeystrokeTimestamp = now
-        lastActionWasSubmit = false
+            val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
+            val now = System.currentTimeMillis()
+            sawSelectionDelete = true
+            lastKeystrokeTimestamp = now
+            lastActionWasSubmit = false
 
-        if (deletedLength > 0 && liveCharIndices.isNotEmpty()) {
-            val numToDelete = deletedLength.coerceAtMost(liveCharIndices.size)
-            val removedIndices = ArrayList<Int>()
-            repeat(numToDelete) {
-                removedIndices.add(liveCharIndices.removeAt(liveCharIndices.size - 1))
-            }
-            removedIndices.reverse()
+            val isAtEnd = cursorPosition >= buf.length
+            if (isAtEnd) {
+                if (deletedLength > 0 && liveCharIndices.isNotEmpty()) {
+                    val numToDelete = deletedLength.coerceAtMost(liveCharIndices.size)
+                    val removedIndices = ArrayList<Int>()
+                    repeat(numToDelete) {
+                        removedIndices.add(liveCharIndices.removeAt(liveCharIndices.size - 1))
+                    }
+                    removedIndices.reverse()
 
-            val deletedChars = StringBuilder()
-            for (idx in removedIndices) {
-                if (idx in 0 until buf.length) {
-                    deletedChars.append(buf[idx])
+                    if (!isCurrentSessionPassword) {
+                        recordContiguousDeletionsLocked(buf, removedIndices, now)
+                    }
+                    charCounter = (charCounter - numToDelete).coerceAtLeast(0)
+                    cursorPosition = (cursorPosition - numToDelete).coerceAtLeast(0)
+                }
+
+                if (newText.isNotEmpty()) {
+                    val insertStart = buf.length
+                    buf.append(newText)
+                    for (i in 0 until newText.length) {
+                        liveCharIndices.add(insertStart + i)
+                    }
+                    charCounter += newText.length
+                    cursorPosition = buf.length
+                    sawSelectionDelete = false
+                } else if (charCounter > 0) {
+                    sawSelectionDelete = false
+                } else if (charCounter == 0) {
+                    closeSession(context, STATUS_DISCARDED)
+                }
+            } else {
+                var livePosAtCursor = liveCharIndices.count { it < cursorPosition }
+                if (deletedLength > 0 && liveCharIndices.isNotEmpty()) {
+                    val numToDelete = deletedLength.coerceAtMost(liveCharIndices.size)
+                    val startLiveIdx = if (livePosAtCursor >= numToDelete) {
+                        livePosAtCursor - numToDelete
+                    } else {
+                        livePosAtCursor.coerceAtMost(liveCharIndices.size - numToDelete)
+                    }
+                    val removedIndices = ArrayList<Int>(numToDelete)
+                    repeat(numToDelete) {
+                        removedIndices.add(liveCharIndices.removeAt(startLiveIdx))
+                    }
+                    if (!isCurrentSessionPassword) {
+                        recordContiguousDeletionsLocked(buf, removedIndices, now)
+                    }
+                    livePosAtCursor = startLiveIdx
+                    charCounter = (charCounter - numToDelete).coerceAtLeast(0)
+                }
+
+                if (newText.isNotEmpty()) {
+                    val insertPos = mapLiveIndexToBufferIndexLocked(livePosAtCursor)
+                    if (insertPos >= buf.length) {
+                        buf.append(newText)
+                    } else {
+                        buf.insert(insertPos, newText)
+                        for (i in 0 until liveCharIndices.size) {
+                            if (liveCharIndices[i] >= insertPos) {
+                                liveCharIndices[i] += newText.length
+                            }
+                        }
+                        shiftDeletionsForInsertLocked(insertPos, newText.length)
+                    }
+                    for (i in 0 until newText.length) {
+                        liveCharIndices.add(livePosAtCursor + i, insertPos + i)
+                    }
+                    charCounter += newText.length
+                    cursorPosition = insertPos + newText.length
+                    sawSelectionDelete = false
+                } else {
+                    cursorPosition = mapLiveIndexToBufferIndexLocked(livePosAtCursor)
+                    if (charCounter > 0) {
+                        sawSelectionDelete = false
+                    } else {
+                        closeSession(context, STATUS_DISCARDED)
+                    }
                 }
             }
-            val startPos = removedIndices.firstOrNull() ?: (buf.length - numToDelete).coerceAtLeast(0)
-            pendingDeletions.add(
-                PendingDeletion(
-                    char_or_word = deletedChars.toString(),
-                    position = startPos,
-                    deleted_at = now
+
+            if (!isCurrentSessionPassword) {
+                IhDebug.log(
+                    event = "onSelectionReplaced",
+                    sessionId = sessionStartTimestamp,
+                    charCounter = charCounter,
+                    bufferLen = buf.length,
+                    liveIndicesSize = liveCharIndices.size,
+                    deletionsSize = pendingDeletions.size,
+                    pkg = currentPackage,
+                    extra = "deletedLen=$deletedLength newTextLen=${newText.length}"
                 )
-            )
-            charCounter = (charCounter - numToDelete).coerceAtLeast(0)
-            cursorPosition = (cursorPosition - numToDelete).coerceAtLeast(0)
-        }
-
-        if (newText.isNotEmpty()) {
-            val insertStart = buf.length
-            buf.append(newText)
-            for (i in 0 until newText.length) {
-                liveCharIndices.add(insertStart + i)
+                recordAuditEvent("onSelectionReplaced", "<replace_selected_len=$deletedLength,new='$newText'>")
             }
-            charCounter += newText.length
-            cursorPosition = buf.length
-            sawSelectionDelete = false
-        } else if (charCounter > 0) {
-            // Partial selection delete: reset sawSelectionDelete
-            sawSelectionDelete = false
-        } else if (charCounter == 0) {
-            // Full selection delete: all text deleted
-            closeSession(context, STATUS_DISCARDED)
+            checkAndCommitVersion(context, true)
         }
-
-        IhDebug.log(
-            event = "onSelectionReplaced",
-            sessionId = sessionStartTimestamp,
-            charCounter = charCounter,
-            bufferLen = buf.length,
-            liveIndicesSize = liveCharIndices.size,
-            deletionsSize = pendingDeletions.size,
-            pkg = currentPackage,
-            extra = "deletedLen=$deletedLength newTextLen=${newText.length}"
-        )
     }
 
     fun onSelectionDeleted(context: Context, deletedLength: Int) {
@@ -763,69 +3202,142 @@ object InputHistoryRecordingEngine {
      * Records an external insert (such as system paste or autofill) where IME keystroke was bypassed.
      */
     fun onExternalInsert(context: Context, text: String) {
-        if (!isRecordingActive || text.isEmpty()) return
-        cancelPendingEmpty()
+        synchronized(engineLock) {
+            if (!isRecordingActive || text.isEmpty()) return
+            cancelPendingEmpty()
 
-        val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
-        val insertStart = buf.length
-        buf.append(text)
-        for (i in 0 until text.length) {
-            liveCharIndices.add(insertStart + i)
+            val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
+            val insertStart = buf.length
+            buf.append(text)
+            for (i in 0 until text.length) {
+                liveCharIndices.add(insertStart + i)
+            }
+            charCounter += text.length
+            cursorPosition = buf.length
+            lastKeystrokeTimestamp = System.currentTimeMillis()
+            sawSelectionDelete = false
+
+            if (!isCurrentSessionPassword) {
+                IhDebug.log(
+                    event = "onExternalInsert",
+                    sessionId = sessionStartTimestamp,
+                    charCounter = charCounter,
+                    bufferLen = buf.length,
+                    liveIndicesSize = liveCharIndices.size,
+                    deletionsSize = pendingDeletions.size,
+                    pkg = currentPackage,
+                    extra = "len=${text.length}"
+                )
+                recordAuditEvent("onExternalInsert", text)
+            }
+            checkAndCommitVersion(context, true)
         }
-        charCounter += text.length
-        cursorPosition = buf.length
-        lastKeystrokeTimestamp = System.currentTimeMillis()
-        sawSelectionDelete = false
+    }
 
-        IhDebug.log(
-            event = "onExternalInsert",
-            sessionId = sessionStartTimestamp,
-            charCounter = charCounter,
-            bufferLen = buf.length,
-            liveIndicesSize = liveCharIndices.size,
-            deletionsSize = pendingDeletions.size,
-            pkg = currentPackage,
-            extra = "len=${text.length}"
+    /**
+     * Determines whether an EditorInfo configuration represents a true submit action (Send/Go/Search/Done).
+     * Excludes multiline input fields where Enter inserts a newline, unless IME_FLAG_NO_ENTER_ACTION is set.
+     */
+    fun isSubmitAction(editorInfo: EditorInfo?): Boolean {
+        if (editorInfo == null) return true
+
+        val inputType = editorInfo.inputType
+        val isMultiLine = ((inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0) ||
+                          ((inputType and InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0)
+        val noEnterAction = (editorInfo.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+
+        if (isMultiLine && !noEnterAction) {
+            return false
+        }
+
+        val rawAction = editorInfo.actionId
+        val imeAction = editorInfo.imeOptions and EditorInfo.IME_MASK_ACTION
+        val actionId = if (rawAction != 0) rawAction else imeAction
+
+        val submitActions = setOf(
+            EditorInfo.IME_ACTION_SEND,
+            EditorInfo.IME_ACTION_GO,
+            EditorInfo.IME_ACTION_SEARCH,
+            EditorInfo.IME_ACTION_DONE,
+            EditorInfo.IME_ACTION_UNSPECIFIED,
+            EditorInfo.IME_ACTION_NONE
         )
+
+        return actionId in submitActions || !isMultiLine
     }
 
     /**
      * Triggers when user presses Enter or executes an IME editor action.
-     * Step 0.c: Multi-line Enter inserts newline with explicit parentheses; single-line marks submit.
+     * Phase 4: Refines terminal status with multiline submit detection and 300ms delayed field empty check.
      */
     fun onActionOrEnter(context: Context, inputConnection: InputConnection?, attribute: EditorInfo? = null) {
-        if (!isRecordingActive || charCounter == 0) return
+        synchronized(engineLock) {
+            if (isRecordingActive && pendingSuppressedImeEdits.isNotEmpty()) {
+                val tb = inputConnection?.getTextBeforeCursor(200, 0)?.toString()
+                val ta = inputConnection?.getTextAfterCursor(200, 0)?.toString()
+                val icText = if (tb != null || ta != null) "${tb ?: ""}${ta ?: ""}" else null
+                promoteSuppressedImeEditsLocked(context, icText)
+            }
+            if (!isRecordingActive || charCounter == 0) return
 
-        val inputType = attribute?.inputType ?: InputType.TYPE_NULL
-        val isMultiLine = ((inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0) ||
-                          ((inputType and InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0)
+            if (!isSubmitAction(attribute)) {
+                // Multiline Enter without opt-out: append newline and remain in DRAFT/ACTIVE.
+                // In Accessibility primary mode, TYPE_VIEW_TEXT_CHANGED delivers '\n' directly.
+                if (!isImeFallbackSuppressedForAccessibility(context)) {
+                    onKeystroke("\n", context)
+                    recordAuditEvent("onActionOrEnter", "\n")
+                }
+                return
+            }
 
-        if (isMultiLine) {
-            onKeystroke("\n", context)
-            return
-        }
+            lastActionTimestamp = System.currentTimeMillis()
+            lastActionWasSubmit = true
 
-        lastActionTimestamp = System.currentTimeMillis()
-        lastActionWasSubmit = true
+            val rawAction = attribute?.actionId ?: 0
+            val imeAction = (attribute?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+            val effectiveAction = if (rawAction != 0) rawAction else imeAction
 
-        val textBefore = inputConnection?.getTextBeforeCursor(200, 0)
-        val textAfter = inputConnection?.getTextAfterCursor(200, 0)
-        val currentLength = (textBefore?.length ?: 0) + (textAfter?.length ?: 0)
+            fun determineStatus(isEmpty: Boolean): String {
+                return if (isEmpty) {
+                    STATUS_SENT
+                } else if (effectiveAction == EditorInfo.IME_ACTION_SEARCH) {
+                    STATUS_SUBMITTED_QUERY
+                } else {
+                    STATUS_SEND_FAILED_SUSPECTED
+                }
+            }
 
-        IhDebug.log(
-            event = "onActionOrEnter",
-            sessionId = sessionStartTimestamp,
-            charCounter = charCounter,
-            bufferLen = workingBuffer?.length ?: 0,
-            liveIndicesSize = liveCharIndices.size,
-            deletionsSize = pendingDeletions.size,
-            pkg = currentPackage,
-            extra = "fieldLen=$currentLength isMultiLine=$isMultiLine"
-        )
+            val textBefore = inputConnection?.getTextBeforeCursor(200, 0)
+            val textAfter = inputConnection?.getTextAfterCursor(200, 0)
+            val currentLength = (textBefore?.length ?: 0) + (textAfter?.length ?: 0)
 
-        if (inputConnection != null && currentLength == 0) {
-            cancelPendingEmpty()
-            closeSession(context, STATUS_SENT)
+            if (inputConnection != null && currentLength == 0) {
+                cancelPendingEmpty()
+                closeSession(context, STATUS_SENT)
+            } else if (emptyCheckDelayMs <= 0L) {
+                saveCheckpoint(context, STATUS_DRAFT)
+                if (inputConnection != null) {
+                    cancelPendingEmpty()
+                    closeSession(context, determineStatus(currentLength == 0))
+                }
+            } else {
+                saveCheckpoint(context, STATUS_DRAFT)
+                pendingEmptyJob?.cancel()
+                pendingEmptyJob = scope.launch(ioDispatcher) {
+                    delay(emptyCheckDelayMs)
+                    withContext(mainDispatcher) {
+                        synchronized(engineLock) {
+                            if (!isRecordingActive || charCounter == 0) return@withContext
+                            val tb = inputConnection?.getTextBeforeCursor(200, 0)
+                            val ta = inputConnection?.getTextAfterCursor(200, 0)
+                            val len = (tb?.length ?: 0) + (ta?.length ?: 0)
+                            val isEmpty = if (inputConnection != null) len == 0 else false
+                            closeSession(context, determineStatus(isEmpty))
+                        }
+                    }
+                }
+            }
+            recordAuditEvent("onActionOrEnter", "<enter_or_action>")
         }
     }
 
@@ -842,145 +3354,850 @@ object InputHistoryRecordingEngine {
         closeSession(context, status)
     }
 
+    fun checkAndCommitVersion(context: Context?, isWordBoundary: Boolean) {
+        val currentText = getLiveShadowText()
+        if (currentText.isEmpty() || currentText == lastVersionText) return
+
+        val now = System.currentTimeMillis()
+        if (!isWordBoundary && (now - lastVersionAt < 500L)) {
+            pendingVersionDebounceJob?.cancel()
+            pendingVersionDebounceJob = scope.launch(ioDispatcher) {
+                delay(500L)
+                withContext(mainDispatcher) {
+                    synchronized(engineLock) {
+                        checkAndCommitVersion(context, false)
+                    }
+                }
+            }
+            return
+        }
+
+        pendingVersionDebounceJob?.cancel()
+        pendingVersionDebounceJob = null
+        commitVersionRow(context, currentText, now)
+    }
+
+    fun flushPendingVersion(context: Context?) {
+        val currentText = getLiveShadowText()
+        pendingVersionDebounceJob?.cancel()
+        pendingVersionDebounceJob = null
+        if (!isRecordingActive || currentText.isEmpty() || currentText == lastVersionText) return
+        commitVersionRow(context, currentText, System.currentTimeMillis())
+    }
+
+    private fun upsertTestCommittedSessionLocked(session: InputHistorySession): InputHistorySession {
+        val resolvedLifecycle = resolveCanonicalLifecycleIdLocked(session.lifecycle_id)
+        val normalizedSession = if (resolvedLifecycle != session.lifecycle_id) {
+            session.copy(lifecycle_id = resolvedLifecycle)
+        } else {
+            session
+        }
+        if (normalizedSession.lifecycle_id != "legacy") {
+            val matching = testCommittedSessions.filter { it.lifecycle_id == normalizedSession.lifecycle_id }
+            if (matching.isNotEmpty()) {
+                val primary = matching.firstOrNull { it.id == normalizedSession.id } ?: matching.last()
+                val earliestStart = minOf(matching.minOf { it.start_timestamp }, normalizedSession.start_timestamp)
+                val latestEnd = maxOf(matching.maxOf { it.end_timestamp }, normalizedSession.end_timestamp)
+                val mergedRecordKind = if (normalizedSession.record_kind == RECORD_KIND_CHECKPOINT &&
+                    primary.record_kind in setOf(RECORD_KIND_VERSION, RECORD_KIND_SNAPSHOT, RECORD_KIND_TERMINAL)
+                ) {
+                    primary.record_kind
+                } else {
+                    normalizedSession.record_kind
+                }
+                val updated = primary.copy(
+                    start_timestamp = earliestStart,
+                    end_timestamp = latestEnd,
+                    status = normalizedSession.status,
+                    final_text = normalizedSession.final_text,
+                    record_kind = mergedRecordKind,
+                    checkpoint_updated_at = normalizedSession.checkpoint_updated_at,
+                    retry_of = normalizedSession.retry_of ?: primary.retry_of,
+                    duplicate_group_id = normalizedSession.duplicate_group_id ?: primary.duplicate_group_id,
+                    is_password_entry = primary.is_password_entry || normalizedSession.is_password_entry,
+                    vault_entry_id = normalizedSession.vault_entry_id ?: primary.vault_entry_id,
+                    field_type = if (normalizedSession.field_type != "UNKNOWN") normalizedSession.field_type else primary.field_type,
+                    field_label = normalizedSession.field_label ?: primary.field_label,
+                    field_hint = normalizedSession.field_hint ?: primary.field_hint,
+                    field_resource_id = normalizedSession.field_resource_id ?: primary.field_resource_id,
+                    field_confidence = maxOf(primary.field_confidence, normalizedSession.field_confidence),
+                    field_identity_status = if (normalizedSession.field_identity_status != "UNAVAILABLE") normalizedSession.field_identity_status else primary.field_identity_status,
+                    field_detection_source = if (normalizedSession.field_detection_source != "UNKNOWN") normalizedSession.field_detection_source else primary.field_detection_source,
+                    recipient_type = if (normalizedSession.recipient_type != "UNKNOWN") normalizedSession.recipient_type else primary.recipient_type,
+                    recipient_display_name = if (normalizedSession.recipient_type != "UNKNOWN") normalizedSession.recipient_display_name else primary.recipient_display_name,
+                    recipient_username = if (normalizedSession.recipient_type != "UNKNOWN") normalizedSession.recipient_username else primary.recipient_username,
+                    recipient_email = if (normalizedSession.recipient_type != "UNKNOWN") normalizedSession.recipient_email else primary.recipient_email,
+                    recipient_confidence = if (normalizedSession.recipient_type != "UNKNOWN") normalizedSession.recipient_confidence else primary.recipient_confidence,
+                    recipient_source = if (normalizedSession.recipient_type != "UNKNOWN") normalizedSession.recipient_source else primary.recipient_source,
+                    context_last_verified_at = normalizedSession.context_last_verified_at ?: primary.context_last_verified_at
+                )
+                testCommittedSessions.removeAll { it.lifecycle_id == normalizedSession.lifecycle_id }
+                testCommittedSessions.add(updated)
+                return updated
+            }
+        }
+        val assignedId = if (normalizedSession.id == 0L) {
+            (testCommittedSessions.maxOfOrNull { it.id } ?: 0L) + 1L
+        } else {
+            normalizedSession.id
+        }
+        val inserted = normalizedSession.copy(id = assignedId)
+        testCommittedSessions.add(inserted)
+        return inserted
+    }
+
+    private fun persistCanonicalSessionToDb(
+        db: InputHistoryDatabase,
+        rawSession: InputHistorySession,
+        newDeletions: List<PendingDeletion>,
+        sessionToken: Long,
+        sessionKey: String,
+        resyncAllDeletions: List<PendingDeletion>? = null
+    ): Long {
+        val resolvedLifecycle = synchronized(engineLock) {
+            resolveCanonicalLifecycleIdLocked(rawSession.lifecycle_id)
+        }
+        val sessionWithResolvedLifecycle = if (resolvedLifecycle != rawSession.lifecycle_id) {
+            rawSession.copy(lifecycle_id = resolvedLifecycle)
+        } else {
+            rawSession
+        }
+        val dupChecked = checkAndAssignDuplicateGroup(db, sessionWithResolvedLifecycle)
+        var persistedRowId = dupChecked.id
+        var persistedStartTs = dupChecked.start_timestamp
+
+        db.runInTransaction {
+            val dao = db.inputHistoryDao()
+            val delDao = db.deletionEventDao()
+            val corrDao = db.attributionCorrectionDao()
+
+            if (dupChecked.lifecycle_id != "legacy") {
+                val existing = dao.getSessionsByLifecycleId(dupChecked.lifecycle_id)
+                if (existing.isNotEmpty()) {
+                    val canonical = existing.firstOrNull { it.id == dupChecked.id } ?: existing.first()
+                    val redundants = existing.filter { it.id != canonical.id }
+                    if (redundants.isNotEmpty()) {
+                        val redundantIds = redundants.map { it.id }
+                        delDao.reparentDeletions(redundantIds, canonical.id)
+                        corrDao.reparentCorrections(redundantIds, canonical.id)
+                        dao.deleteByIds(redundantIds)
+                    }
+                    val earliestStart = minOf(existing.minOf { it.start_timestamp }, dupChecked.start_timestamp)
+                    val latestEnd = maxOf(canonical.end_timestamp, dupChecked.end_timestamp)
+                    val mergedRecordKind = if (dupChecked.record_kind == RECORD_KIND_CHECKPOINT &&
+                        canonical.record_kind in setOf(RECORD_KIND_VERSION, RECORD_KIND_SNAPSHOT, RECORD_KIND_TERMINAL)
+                    ) {
+                        canonical.record_kind
+                    } else {
+                        dupChecked.record_kind
+                    }
+                    val correctedRow = existing.firstOrNull { it.corrected_at != null }
+                    val updated = canonical.copy(
+                        app_package = dupChecked.app_package,
+                        app_label = dupChecked.app_label,
+                        start_timestamp = earliestStart,
+                        end_timestamp = latestEnd,
+                        status = dupChecked.status,
+                        final_text = dupChecked.final_text,
+                        initial_text = canonical.initial_text.ifEmpty { dupChecked.initial_text },
+                        user_id = dupChecked.user_id,
+                        attribution_confidence = dupChecked.attribution_confidence,
+                        attribution_evidence = dupChecked.attribution_evidence,
+                        field_fingerprint = dupChecked.field_fingerprint,
+                        record_kind = mergedRecordKind,
+                        checkpoint_updated_at = dupChecked.checkpoint_updated_at,
+                        retry_of = dupChecked.retry_of ?: canonical.retry_of,
+                        duplicate_group_id = dupChecked.duplicate_group_id ?: canonical.duplicate_group_id,
+                        effective_user_id = canonical.effective_user_id ?: correctedRow?.effective_user_id,
+                        effective_package_name = canonical.effective_package_name ?: correctedRow?.effective_package_name,
+                        corrected_at = canonical.corrected_at ?: correctedRow?.corrected_at,
+                        is_password_entry = canonical.is_password_entry || dupChecked.is_password_entry,
+                        vault_entry_id = dupChecked.vault_entry_id ?: canonical.vault_entry_id,
+                        field_type = if (dupChecked.field_type != "UNKNOWN") dupChecked.field_type else canonical.field_type,
+                        field_label = dupChecked.field_label ?: canonical.field_label,
+                        field_hint = dupChecked.field_hint ?: canonical.field_hint,
+                        field_resource_id = dupChecked.field_resource_id ?: canonical.field_resource_id,
+                        field_confidence = maxOf(canonical.field_confidence, dupChecked.field_confidence),
+                        field_identity_status = if (dupChecked.field_identity_status != "UNAVAILABLE") dupChecked.field_identity_status else canonical.field_identity_status,
+                        field_detection_source = if (dupChecked.field_detection_source != "UNKNOWN") dupChecked.field_detection_source else canonical.field_detection_source,
+                        recipient_type = if (dupChecked.recipient_type != "UNKNOWN") dupChecked.recipient_type else canonical.recipient_type,
+                        recipient_display_name = if (dupChecked.recipient_type != "UNKNOWN") dupChecked.recipient_display_name else canonical.recipient_display_name,
+                        recipient_username = if (dupChecked.recipient_type != "UNKNOWN") dupChecked.recipient_username else canonical.recipient_username,
+                        recipient_email = if (dupChecked.recipient_type != "UNKNOWN") dupChecked.recipient_email else canonical.recipient_email,
+                        recipient_confidence = if (dupChecked.recipient_type != "UNKNOWN") dupChecked.recipient_confidence else canonical.recipient_confidence,
+                        recipient_source = if (dupChecked.recipient_type != "UNKNOWN") dupChecked.recipient_source else canonical.recipient_source,
+                        context_last_verified_at = dupChecked.context_last_verified_at ?: canonical.context_last_verified_at
+                    )
+                    dao.updateSession(updated)
+                    persistedRowId = canonical.id
+                    persistedStartTs = earliestStart
+                } else {
+                    persistedRowId = dao.insertSession(dupChecked.copy(id = 0L))
+                }
+            } else {
+                persistedRowId = if (dupChecked.id == 0L) {
+                    dao.insertSession(dupChecked)
+                } else {
+                    dao.updateSession(dupChecked)
+                    dupChecked.id
+                }
+            }
+
+            if (!dupChecked.is_password_entry) {
+                if (resyncAllDeletions != null) {
+                    delDao.deleteDeletionsForSession(persistedRowId)
+                    if (resyncAllDeletions.isNotEmpty()) {
+                        val events = resyncAllDeletions.map {
+                            DeletionEvent(
+                                session_id = persistedRowId,
+                                char_or_word = it.char_or_word,
+                                position = it.position,
+                                deleted_at = it.deleted_at
+                            )
+                        }
+                        delDao.insertAll(events)
+                    }
+                } else if (newDeletions.isNotEmpty()) {
+                    val events = newDeletions.map {
+                        DeletionEvent(
+                            session_id = persistedRowId,
+                            char_or_word = it.char_or_word,
+                            position = it.position,
+                            deleted_at = it.deleted_at
+                        )
+                    }
+                    delDao.insertAll(events)
+                }
+            }
+        }
+
+        synchronized(engineLock) {
+            if (activeSessionToken == sessionToken) {
+                currentSessionRowId = persistedRowId
+                if (dupChecked.record_kind == RECORD_KIND_CHECKPOINT) {
+                    currentCheckpointRowId = persistedRowId
+                }
+                sessionStartTimestamp = persistedStartTs
+            }
+            recordFieldLifecycleCacheLocked(
+                key = sessionKey,
+                lifecycleId = dupChecked.lifecycle_id,
+                rowId = persistedRowId,
+                startTimestamp = persistedStartTs,
+                lastText = dupChecked.final_text,
+                status = dupChecked.status,
+                updatedAt = dupChecked.end_timestamp,
+                isPasswordEntry = dupChecked.is_password_entry,
+                vaultEntryId = dupChecked.vault_entry_id
+            )
+        }
+        return persistedRowId
+    }
+
+    private fun commitVersionRow(context: Context?, currentText: String, now: Long) {
+        val (session, sessionToken, sessionKey, extraData) = synchronized(engineLock) {
+            val isPassword = isCurrentSessionPassword
+            val vaultId = if (isPassword) {
+                currentVaultEntryId ?: java.util.UUID.randomUUID().toString().also { currentVaultEntryId = it }
+            } else null
+
+            val fullBufferText = if (isPassword) currentText else (workingBuffer?.toString() ?: currentText)
+
+            val termText = lastTerminalNormalizedText
+            val termId = lastTerminalRowId
+            val isWithin30s = !isPassword && termText != null && termId != null && (now - lastTerminalTimestamp <= 30_000L)
+            val normCurrent = normalizeForCompare(fullBufferText)
+
+            val (recordKind, status, retryOfId) = if (isWithin30s && normCurrent == termText) {
+                Triple(RECORD_KIND_VERSION, STATUS_RETRY_SUSPECTED, termId)
+            } else {
+                Triple(RECORD_KIND_VERSION, STATUS_DRAFT, null)
+            }
+
+            val storedFinalText = if (isPassword && currentText.isNotEmpty()) {
+                HistorySecurityManager.MASKED_PASSWORD_PLACEHOLDER
+            } else {
+                fullBufferText
+            }
+
+            val resolvedLifecycle = resolveCanonicalLifecycleIdLocked(currentLifecycleId)
+            val s = attachContextFieldsLocked(
+                InputHistorySession(
+                    id = currentSessionRowId,
+                    app_package = currentPackage,
+                    app_label = currentAppLabel,
+                    start_timestamp = sessionStartTimestamp,
+                    end_timestamp = now,
+                    status = status,
+                    final_text = storedFinalText,
+                    initial_text = if (isPassword) "" else initialText,
+                    user_id = currentUserId,
+                    attribution_confidence = currentAttributionConfidence,
+                    attribution_evidence = currentAttributionEvidence,
+                    field_fingerprint = currentFieldFingerprint,
+                    record_kind = recordKind,
+                    checkpoint_updated_at = null,
+                    lifecycle_id = resolvedLifecycle,
+                    retry_of = retryOfId,
+                    duplicate_group_id = null,
+                    is_password_entry = isPassword,
+                    vault_entry_id = vaultId
+                ),
+                isPassword = isPassword
+            )
+            val resyncList = if (!isPassword && needsDeletionResync) {
+                needsDeletionResync = false
+                persistedDeletionsCount = pendingDeletions.size
+                ArrayList(pendingDeletions)
+            } else null
+
+            lastVersionAt = now
+            lastVersionText = currentText
+            recordFieldLifecycleCacheLocked(
+                key = sessionFieldKey,
+                lifecycleId = resolvedLifecycle,
+                rowId = currentSessionRowId,
+                startTimestamp = sessionStartTimestamp,
+                lastText = storedFinalText,
+                status = status,
+                updatedAt = now,
+                isPasswordEntry = isPassword,
+                vaultEntryId = vaultId
+            )
+            DataQuad(s, activeSessionToken, sessionFieldKey, Pair(if (isPassword) currentText else null, resyncList))
+        }
+
+        val rawSecretToVault = extraData.first
+        val resyncList = extraData.second
+
+        if (isTestMode) {
+            if (context != null && session.is_password_entry && session.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
+                PasswordCaptureService.storeCapturedPassword(context, session.vault_entry_id, rawSecretToVault)
+            }
+            val dupCheckedSession = checkAndAssignDuplicateGroup(null, session)
+            val persisted = synchronized(engineLock) {
+                upsertTestCommittedSessionLocked(dupCheckedSession).also {
+                    if (activeSessionToken == sessionToken) {
+                        currentSessionRowId = it.id
+                    }
+                    recordFieldLifecycleCacheLocked(
+                        key = sessionKey,
+                        lifecycleId = it.lifecycle_id,
+                        rowId = it.id,
+                        startTimestamp = it.start_timestamp,
+                        lastText = it.final_text,
+                        status = it.status,
+                        updatedAt = it.end_timestamp,
+                        isPasswordEntry = it.is_password_entry,
+                        vaultEntryId = it.vault_entry_id
+                    )
+                }
+            }
+            onVersionCommittedForTest?.invoke(persisted)
+        } else if (context != null) {
+            val appContext = context.applicationContext
+            enqueueDbTask {
+                if (session.is_password_entry && session.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
+                    PasswordCaptureService.storeCapturedPassword(appContext, session.vault_entry_id, rawSecretToVault)
+                }
+                val db = InputHistoryDatabase.getInstance(appContext)
+                persistCanonicalSessionToDb(db, session, emptyList(), sessionToken, sessionKey, resyncList)
+            }
+        }
+    }
+
+    private data class DataQuad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    private data class SnapshotDispatch(
+        val session: InputHistorySession,
+        val newDeletions: List<PendingDeletion>,
+        val sessionInfo: Pair<Long, String>,
+        val rawSecret: String?,
+        val resyncAllDeletions: List<PendingDeletion>?
+    )
+
+    fun commitSnapshotRow(context: Context?) {
+        val dispatch = synchronized(engineLock) {
+            if (!isRecordingActive || charCounter == 0 || workingBuffer.isNullOrEmpty()) return
+            val isPassword = isCurrentSessionPassword
+            val fullText = if (isPassword) {
+                getLiveShadowText()
+            } else {
+                workingBuffer?.toString() ?: ""
+            }
+            val vaultId = if (isPassword) {
+                currentVaultEntryId ?: java.util.UUID.randomUUID().toString().also { currentVaultEntryId = it }
+            } else null
+            val storedFinalText = if (isPassword && fullText.isNotEmpty()) {
+                HistorySecurityManager.MASKED_PASSWORD_PLACEHOLDER
+            } else {
+                fullText
+            }
+            val now = System.currentTimeMillis()
+            val resolvedLifecycle = resolveCanonicalLifecycleIdLocked(currentLifecycleId)
+            val session = attachContextFieldsLocked(
+                InputHistorySession(
+                    id = currentSessionRowId,
+                    app_package = currentPackage,
+                    app_label = currentAppLabel,
+                    start_timestamp = sessionStartTimestamp,
+                    end_timestamp = now,
+                    status = STATUS_DRAFT,
+                    final_text = storedFinalText,
+                    initial_text = if (isPassword) "" else initialText,
+                    user_id = currentUserId,
+                    attribution_confidence = currentAttributionConfidence,
+                    attribution_evidence = currentAttributionEvidence,
+                    field_fingerprint = currentFieldFingerprint,
+                    record_kind = RECORD_KIND_SNAPSHOT,
+                    checkpoint_updated_at = null,
+                    lifecycle_id = resolvedLifecycle,
+                    retry_of = null,
+                    duplicate_group_id = null,
+                    is_password_entry = isPassword,
+                    vault_entry_id = vaultId
+                ),
+                isPassword = isPassword
+            )
+            val resyncList = if (!isPassword && needsDeletionResync) {
+                needsDeletionResync = false
+                persistedDeletionsCount = pendingDeletions.size
+                ArrayList(pendingDeletions)
+            } else null
+            val newDels = if (resyncList == null && !isPassword && pendingDeletions.size > persistedDeletionsCount) {
+                ArrayList(pendingDeletions.subList(persistedDeletionsCount, pendingDeletions.size)).also {
+                    persistedDeletionsCount += it.size
+                }
+            } else {
+                emptyList()
+            }
+            recordFieldLifecycleCacheLocked(
+                key = sessionFieldKey,
+                lifecycleId = resolvedLifecycle,
+                rowId = currentSessionRowId,
+                startTimestamp = sessionStartTimestamp,
+                lastText = storedFinalText,
+                status = STATUS_DRAFT,
+                updatedAt = now,
+                isPasswordEntry = isPassword,
+                vaultEntryId = vaultId
+            )
+            SnapshotDispatch(session, newDels, Pair(activeSessionToken, sessionFieldKey), if (isPassword) fullText else null, resyncList)
+        }
+
+        val sessionSnapshot = dispatch.session
+        val allDels = dispatch.newDeletions
+        val sessionInfo = dispatch.sessionInfo
+        val rawSecretToVault = dispatch.rawSecret
+        val resyncList = dispatch.resyncAllDeletions
+
+        if (isTestMode) {
+            if (context != null && sessionSnapshot.is_password_entry && sessionSnapshot.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
+                PasswordCaptureService.storeCapturedPassword(context, sessionSnapshot.vault_entry_id, rawSecretToVault)
+            }
+            val dupChecked = checkAndAssignDuplicateGroup(null, sessionSnapshot)
+            val persisted = synchronized(engineLock) {
+                upsertTestCommittedSessionLocked(dupChecked).also {
+                    if (activeSessionToken == sessionInfo.first) {
+                        currentSessionRowId = it.id
+                    }
+                    recordFieldLifecycleCacheLocked(
+                        key = sessionInfo.second,
+                        lifecycleId = it.lifecycle_id,
+                        rowId = it.id,
+                        startTimestamp = it.start_timestamp,
+                        lastText = it.final_text,
+                        status = it.status,
+                        updatedAt = it.end_timestamp,
+                        isPasswordEntry = it.is_password_entry,
+                        vaultEntryId = it.vault_entry_id
+                    )
+                }
+            }
+            onSnapshotCommittedForTest?.invoke(persisted)
+        } else if (context != null) {
+            val appContext = context.applicationContext
+            enqueueDbTask {
+                if (sessionSnapshot.is_password_entry && sessionSnapshot.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
+                    PasswordCaptureService.storeCapturedPassword(appContext, sessionSnapshot.vault_entry_id, rawSecretToVault)
+                }
+                val db = InputHistoryDatabase.getInstance(appContext)
+                persistCanonicalSessionToDb(db, sessionSnapshot, allDels, sessionInfo.first, sessionInfo.second, resyncList)
+            }
+        }
+    }
+
+    fun onUserDismissedKeyboard(context: Context?) {
+        pendingSnapshotJob?.cancel()
+        pendingSnapshotJob = null
+        commitSnapshotRow(context)
+    }
+
+    fun checkAndAssignDuplicateGroup(
+        db: InputHistoryDatabase?,
+        session: InputHistorySession
+    ): InputHistorySession {
+        if (session.is_password_entry) {
+            return session
+        }
+        if (session.record_kind !in setOf(RECORD_KIND_VERSION, RECORD_KIND_SNAPSHOT, RECORD_KIND_TERMINAL)) {
+            return session
+        }
+        val normNew = normalizeForCompare(session.final_text)
+        if (normNew.isEmpty()) return session
+
+        val minTimestamp = session.start_timestamp - 5 * 60 * 1000L
+        val matches = ArrayList<InputHistorySession>()
+
+        if (db != null) {
+            val candidates = db.inputHistoryDao().findPotentialDuplicates(
+                appPackage = session.app_package,
+                userId = session.user_id,
+                lifecycleId = session.lifecycle_id,
+                minTimestamp = minTimestamp
+            )
+            for (c in candidates) {
+                if (normalizeForCompare(c.final_text) == normNew) {
+                    matches.add(c)
+                }
+            }
+        } else if (isTestMode) {
+            for (c in testCommittedSessions) {
+                if (c.app_package == session.app_package &&
+                    c.user_id == session.user_id &&
+                    c.lifecycle_id != session.lifecycle_id &&
+                    c.start_timestamp >= minTimestamp &&
+                    c.record_kind in setOf(RECORD_KIND_VERSION, RECORD_KIND_SNAPSHOT, RECORD_KIND_TERMINAL) &&
+                    normalizeForCompare(c.final_text) == normNew
+                ) {
+                    matches.add(c)
+                }
+            }
+        }
+
+        if (matches.isNotEmpty()) {
+            val existingGroupId = matches.firstOrNull { !it.duplicate_group_id.isNullOrEmpty() }?.duplicate_group_id
+            val groupId = existingGroupId ?: java.util.UUID.randomUUID().toString()
+
+            if (db != null) {
+                val ids = matches.map { it.id }.filter { it != 0L }
+                if (ids.isNotEmpty()) {
+                    db.inputHistoryDao().updateDuplicateGroupId(ids, groupId)
+                }
+            }
+            if (isTestMode) {
+                for (i in 0 until testCommittedSessions.size) {
+                    val old = testCommittedSessions[i]
+                    if (matches.any { it.id == old.id && it.id != 0L } || matches.contains(old)) {
+                        testCommittedSessions[i] = old.copy(duplicate_group_id = groupId)
+                    }
+                }
+            }
+            return session.copy(duplicate_group_id = groupId)
+        }
+
+        return session
+    }
+
     /**
      * Handles keyboard dismissal / finish input.
      * Step 0.b: Saves draft row to database when pausing so text is never lost on process death.
      */
-    fun onFinishInput(context: Context? = null) {
-        if (!isRecordingActive) return
+    fun onFinishInput(context: Context? = null, userDismissed: Boolean = false, expectedPackage: String? = null) {
+        synchronized(engineLock) {
+            if (!isRecordingActive) return
 
-        IhDebug.log(
-            event = "onFinishInput",
-            sessionId = sessionStartTimestamp,
-            charCounter = charCounter,
-            bufferLen = workingBuffer?.length ?: 0,
-            liveIndicesSize = liveCharIndices.size,
-            deletionsSize = pendingDeletions.size,
-            pkg = currentPackage,
-            extra = "hasContext=${context != null} charCounter=$charCounter testMode=$isTestMode"
-        )
-
-        val buf = workingBuffer
-        if (context != null && buf != null && buf.isNotEmpty()) {
-            if (charCounter > 0 && (!isTestMode || testPauseSessionsOnFinish)) {
-                // Step 0.b & Sub-phase 3.5: Mark session paused and persist draft checkpoint to DB
-                isSessionPaused = true
-                saveCheckpoint(context, STATUS_DRAFT)
+            val expPkg = expectedPackage?.trim().orEmpty()
+            if (expPkg.isNotEmpty() && currentPackage.isNotEmpty() && currentPackage != "unknown" && expPkg != currentPackage) {
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.IME,
+                        eventType = "ignored_stale_finish_input",
+                        sessionId = currentLifecycleId,
+                        timestamp = System.currentTimeMillis(),
+                        failureCategory = CaptureDiagnostics.FailureCategory.APP_TRANSITION,
+                        captureConfidence = currentCaptureConfidence,
+                        detail = "expected=$expPkg active=$currentPackage"
+                    )
+                )
                 return
-            } else {
-                val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
-                    STATUS_SENT
-                } else {
-                    STATUS_LEFT_FIELD
-                }
-                closeSession(context, status)
             }
-        }
 
-        resetSessionState()
-        isRecordingActive = false
-        workingBuffer = null
+            if (pendingSuppressedImeEdits.isNotEmpty()) {
+                promoteSuppressedImeEditsLocked(context)
+            }
+
+            if (!isCurrentSessionPassword) {
+                IhDebug.log(
+                    event = "onFinishInput",
+                    sessionId = sessionStartTimestamp,
+                    charCounter = charCounter,
+                    bufferLen = workingBuffer?.length ?: 0,
+                    liveIndicesSize = liveCharIndices.size,
+                    deletionsSize = pendingDeletions.size,
+                    pkg = currentPackage,
+                    extra = "hasContext=${context != null} charCounter=$charCounter testMode=$isTestMode userDismissed=$userDismissed"
+                )
+            }
+
+            val buf = workingBuffer
+            if (context != null && buf != null && buf.isNotEmpty()) {
+                flushPendingVersion(context)
+                if (charCounter > 0 && (!isTestMode || testPauseSessionsOnFinish || userDismissed)) {
+                    // Step 0.b & Sub-phase 3.5: Mark session paused and persist draft checkpoint to DB
+                    isSessionPaused = true
+                    saveCheckpoint(context, STATUS_DRAFT)
+
+                    if (userDismissed) {
+                        commitSnapshotRow(context)
+                    } else if (snapshotGracePeriodMs <= 0L) {
+                        commitSnapshotRow(context)
+                    } else {
+                        pendingSnapshotJob?.cancel()
+                        pendingSnapshotJob = scope.launch(ioDispatcher) {
+                            delay(snapshotGracePeriodMs)
+                            withContext(mainDispatcher) {
+                                synchronized(engineLock) {
+                                    if (isRecordingActive && charCounter > 0) {
+                                        commitSnapshotRow(context)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return
+                } else {
+                    val status = if (lastActionWasSubmit || (lastActionTimestamp > 0 && lastActionTimestamp >= lastKeystrokeTimestamp)) {
+                        STATUS_SENT
+                    } else {
+                        STATUS_LEFT_FIELD
+                    }
+                    closeSession(context, status)
+                }
+            } else if (!userDismissed && isAccessibilitySessionActive && (System.currentTimeMillis() - lastAccessibilityStartAtMs) < 600L) {
+                // Transient IME onFinishInput during rapid Activity/Fragment switch while Accessibility holds focus
+                return
+            }
+
+            resetSessionState()
+            isRecordingActive = false
+            workingBuffer = null
+        }
     }
 
     /**
-     * Sub-phase 3.5 / Round 2 item 1: Saves a lightweight checkpoint draft row to Room,
-     * maintaining one single row per session (no duplicates) and appending
-     * new deletion events in batches. Takes snapshot under engineLock and delegates DB write to ioDispatcher.
+     * Sub-phase 3.5 / Phase 5: Saves a lightweight checkpoint draft row to Room with record_kind='CHECKPOINT',
+     * maintaining exactly ONE canonical row per lifecycle.
      */
     fun saveCheckpoint(context: Context, status: String = STATUS_DRAFT) {
-        val (sessionSnapshot, newDeletions) = synchronized(engineLock) {
+        val dispatch = synchronized(engineLock) {
             if (!isRecordingActive || charCounter == 0 || workingBuffer.isNullOrEmpty()) return
-            val fullText = workingBuffer?.toString() ?: ""
+            val isPassword = isCurrentSessionPassword
+            val fullText = if (isPassword) {
+                getLiveShadowText()
+            } else {
+                workingBuffer?.toString() ?: ""
+            }
+            val vaultId = if (isPassword) {
+                currentVaultEntryId ?: java.util.UUID.randomUUID().toString().also { currentVaultEntryId = it }
+            } else null
+            val storedFinalText = if (isPassword && fullText.isNotEmpty()) {
+                HistorySecurityManager.MASKED_PASSWORD_PLACEHOLDER
+            } else {
+                fullText
+            }
             val now = System.currentTimeMillis()
-            val session = InputHistorySession(
-                id = currentSessionRowId,
-                app_package = currentPackage,
-                app_label = currentAppLabel,
-                start_timestamp = sessionStartTimestamp,
-                end_timestamp = now,
-                status = status,
-                final_text = fullText,
-                initial_text = initialText
+            val resolvedLifecycle = resolveCanonicalLifecycleIdLocked(currentLifecycleId)
+            val rowHintId = if (currentCheckpointRowId != 0L) currentCheckpointRowId else currentSessionRowId
+            val session = attachContextFieldsLocked(
+                InputHistorySession(
+                    id = rowHintId,
+                    app_package = currentPackage,
+                    app_label = currentAppLabel,
+                    start_timestamp = sessionStartTimestamp,
+                    end_timestamp = now,
+                    status = status,
+                    final_text = storedFinalText,
+                    initial_text = if (isPassword) "" else initialText,
+                    user_id = currentUserId,
+                    attribution_confidence = currentAttributionConfidence,
+                    attribution_evidence = currentAttributionEvidence,
+                    field_fingerprint = currentFieldFingerprint,
+                    record_kind = RECORD_KIND_CHECKPOINT,
+                    checkpoint_updated_at = now,
+                    lifecycle_id = resolvedLifecycle,
+                    retry_of = null,
+                    duplicate_group_id = null,
+                    is_password_entry = isPassword,
+                    vault_entry_id = vaultId
+                ),
+                isPassword = isPassword
             )
 
-            val dels = if (pendingDeletions.size > persistedDeletionsCount) {
-                ArrayList(pendingDeletions.subList(persistedDeletionsCount, pendingDeletions.size))
+            val resyncList = if (!isTestMode && !isPassword && needsDeletionResync) {
+                needsDeletionResync = false
+                persistedDeletionsCount = pendingDeletions.size
+                ArrayList(pendingDeletions)
+            } else null
+
+            val dels = if (resyncList == null && !isPassword && pendingDeletions.size > persistedDeletionsCount) {
+                ArrayList(pendingDeletions.subList(persistedDeletionsCount, pendingDeletions.size)).also {
+                    if (!isTestMode) {
+                        persistedDeletionsCount += it.size
+                    }
+                }
             } else {
                 emptyList()
             }
 
             lastCheckpointTimestamp = now
             lastCheckpointKeystrokeCount = charCounter
-            Pair(session, dels)
+            recordFieldLifecycleCacheLocked(
+                key = sessionFieldKey,
+                lifecycleId = resolvedLifecycle,
+                rowId = rowHintId,
+                startTimestamp = sessionStartTimestamp,
+                lastText = storedFinalText,
+                status = status,
+                updatedAt = now,
+                isPasswordEntry = isPassword,
+                vaultEntryId = vaultId
+            )
+            SnapshotDispatch(session, dels, Pair(activeSessionToken, sessionFieldKey), if (isPassword) fullText else null, resyncList)
+        }
+
+        val sessionSnapshot = dispatch.session
+        val newDeletions = dispatch.newDeletions
+        val sessionInfo = dispatch.sessionInfo
+        val rawSecretToVault = dispatch.rawSecret
+        val resyncList = dispatch.resyncAllDeletions
+
+        if (isTestMode && sessionSnapshot.is_password_entry && sessionSnapshot.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
+            PasswordCaptureService.storeCapturedPassword(context, sessionSnapshot.vault_entry_id, rawSecretToVault)
         }
 
         onCheckpointSavedForTest?.invoke(sessionSnapshot, newDeletions)
 
         if (!isTestMode) {
             val appContext = context.applicationContext
-            scope.launch(ioDispatcher) {
-                try {
-                    val db = InputHistoryDatabase.getInstance(appContext)
-                    db.runInTransaction {
-                        if (sessionSnapshot.id == 0L) {
-                            val newId = db.inputHistoryDao().insertSession(sessionSnapshot)
-                            synchronized(engineLock) {
-                                if (currentSessionRowId == 0L) {
-                                    currentSessionRowId = newId
-                                }
-                            }
-                        } else {
-                            db.inputHistoryDao().updateSession(sessionSnapshot)
-                        }
-
-                        if (newDeletions.isNotEmpty()) {
-                            val targetId = sessionSnapshot.id.takeIf { it != 0L } ?: synchronized(engineLock) { currentSessionRowId }
-                            val events = newDeletions.map {
-                                DeletionEvent(
-                                    session_id = targetId,
-                                    char_or_word = it.char_or_word,
-                                    position = it.position,
-                                    deleted_at = it.deleted_at
-                                )
-                            }
-                            db.deletionEventDao().insertAll(events)
-                            synchronized(engineLock) {
-                                persistedDeletionsCount += newDeletions.size
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    if (BuildConfig.DEBUG) {
-                        Log.e("IHDBG", "Error saving checkpoint: ${e.message}", e)
-                    }
+            enqueueDbTask {
+                if (sessionSnapshot.is_password_entry && sessionSnapshot.vault_entry_id != null && !rawSecretToVault.isNullOrEmpty()) {
+                    PasswordCaptureService.storeCapturedPassword(appContext, sessionSnapshot.vault_entry_id, rawSecretToVault)
                 }
+                val db = InputHistoryDatabase.getInstance(appContext)
+                persistCanonicalSessionToDb(db, sessionSnapshot, newDeletions, sessionInfo.first, sessionInfo.second, resyncList)
             }
         }
     }
 
+    private data class CloseSessionData(
+        val session: InputHistorySession,
+        val remainingDeletions: List<PendingDeletion>,
+        val allDeletions: List<PendingDeletion>,
+        val hasMerge: Boolean,
+        val targetMergeId: Long,
+        val effectiveFullText: String,
+        val sessionKey: String,
+        val sessionToken: Long,
+        val rawSecretToVault: String? = null,
+        val resyncAllDeletions: List<PendingDeletion>? = null
+    )
+
     private fun closeSession(context: Context, status: String) {
-        val (sessionSnapshot, remainingDeletionsSnapshot, allDeletionsSnapshot) = synchronized(engineLock) {
+        pendingVersionDebounceJob?.cancel()
+        pendingSnapshotJob?.cancel()
+
+        val closeData = synchronized(engineLock) {
             cancelPendingEmpty()
             val endTimestamp = System.currentTimeMillis()
-            val fullText = workingBuffer?.toString() ?: ""
-            val session = InputHistorySession(
-                id = currentSessionRowId,
-                app_package = currentPackage,
-                app_label = currentAppLabel,
-                start_timestamp = sessionStartTimestamp,
-                end_timestamp = endTimestamp,
-                status = status,
-                final_text = fullText,
-                initial_text = initialText
+            val isPassword = isCurrentSessionPassword
+            val fullText = if (isPassword) {
+                getLiveShadowText()
+            } else {
+                workingBuffer?.toString() ?: ""
+            }
+            val vaultId = if (isPassword && fullText.isNotEmpty()) {
+                currentVaultEntryId ?: java.util.UUID.randomUUID().toString().also { currentVaultEntryId = it }
+            } else if (isPassword) {
+                currentVaultEntryId
+            } else null
+            val storedFinalText = if (isPassword && fullText.isNotEmpty()) {
+                HistorySecurityManager.MASKED_PASSWORD_PLACEHOLDER
+            } else {
+                fullText
+            }
+            val currentKey = sessionFieldKey
+            val closingToken = activeSessionToken
+            val resolvedLifecycle = resolveCanonicalLifecycleIdLocked(currentLifecycleId)
+
+            val termText = lastTerminalNormalizedText
+            val termId = lastTerminalRowId
+            val retryOfId = if (!isPassword && termText != null && termId != null && (endTimestamp - lastTerminalTimestamp <= 30_000L)) {
+                if (normalizeForCompare(fullText) == termText) termId else null
+            } else null
+
+            val finalStatus = if (retryOfId != null) STATUS_RETRY_SUSPECTED else status
+
+            val session = attachContextFieldsLocked(
+                InputHistorySession(
+                    id = currentSessionRowId,
+                    app_package = currentPackage,
+                    app_label = currentAppLabel,
+                    start_timestamp = sessionStartTimestamp,
+                    end_timestamp = endTimestamp,
+                    status = finalStatus,
+                    final_text = storedFinalText,
+                    initial_text = if (isPassword) "" else initialText,
+                    user_id = currentUserId,
+                    attribution_confidence = currentAttributionConfidence,
+                    attribution_evidence = currentAttributionEvidence,
+                    field_fingerprint = currentFieldFingerprint,
+                    record_kind = RECORD_KIND_TERMINAL,
+                    checkpoint_updated_at = null,
+                    lifecycle_id = resolvedLifecycle,
+                    retry_of = retryOfId,
+                    duplicate_group_id = null,
+                    is_password_entry = isPassword,
+                    vault_entry_id = vaultId
+                ),
+                isPassword = isPassword
             )
 
-            val remainingDeletions = if (pendingDeletions.size > persistedDeletionsCount) {
+            val retryEligibleTerminalStatuses = setOf(
+                STATUS_CLEARED_UNKNOWN,
+                STATUS_SEND_FAILED_SUSPECTED,
+                STATUS_DISCARDED,
+                STATUS_SUBMITTED_QUERY
+            )
+            if (!isPassword && finalStatus in retryEligibleTerminalStatuses) {
+                lastTerminalNormalizedText = normalizeForCompare(fullText)
+                lastTerminalTimestamp = endTimestamp
+                lastTerminalRowId = if (currentSessionRowId != 0L) currentSessionRowId else sessionStartTimestamp
+            } else {
+                lastTerminalNormalizedText = null
+                lastTerminalRowId = null
+                lastTerminalTimestamp = 0L
+            }
+
+            recordFieldLifecycleCacheLocked(
+                key = currentKey,
+                lifecycleId = resolvedLifecycle,
+                rowId = currentSessionRowId,
+                startTimestamp = sessionStartTimestamp,
+                lastText = storedFinalText,
+                status = finalStatus,
+                updatedAt = endTimestamp,
+                isPasswordEntry = isPassword,
+                vaultEntryId = vaultId
+            )
+
+            val allDeletions = if (isPassword) emptyList() else ArrayList(pendingDeletions)
+            val resyncList = if (!isPassword && needsDeletionResync) allDeletions else null
+            val remainingDeletions = if (resyncList == null && !isPassword && pendingDeletions.size > persistedDeletionsCount) {
                 ArrayList(pendingDeletions.subList(persistedDeletionsCount, pendingDeletions.size))
             } else {
                 emptyList()
             }
-
-            val allDeletions = ArrayList(pendingDeletions)
 
             // Reset session state for subsequent input in the same field
             charCounter = 0
@@ -988,63 +4205,111 @@ object InputHistoryRecordingEngine {
             liveCharIndices.clear()
             pendingDeletions.clear()
             currentSessionRowId = 0L
+            currentCheckpointRowId = 0L
             persistedDeletionsCount = 0
+            needsDeletionResync = false
             isSequentialDeletion = false
             sawSelectionDelete = false
+            hadFullSelectionBeforeClear = false
             liveState = LiveState.ACTIVE
             lastActionWasSubmit = false
             lastActionTimestamp = 0L
             lastKeystrokeTimestamp = 0L
             lastCheckpointKeystrokeCount = 0
             lastCheckpointTimestamp = 0L
+            lastVersionAt = 0L
+            lastVersionText = ""
             cursorPosition = 0
             sessionStartTimestamp = System.currentTimeMillis()
+            mergedFromSessionId = 0L
+            mergedPrefixText = ""
+            isCurrentSessionPassword = false
+            currentVaultEntryId = null
+            currentRecipientContext = RecipientContext.UNKNOWN
+            currentWindowId = -1
 
-            Triple(session, remainingDeletions, allDeletions)
+            CloseSessionData(
+                session = session,
+                remainingDeletions = remainingDeletions,
+                allDeletions = allDeletions,
+                hasMerge = false,
+                targetMergeId = 0L,
+                effectiveFullText = storedFinalText,
+                sessionKey = currentKey,
+                sessionToken = closingToken,
+                rawSecretToVault = if (isPassword) fullText else null,
+                resyncAllDeletions = resyncList
+            )
         }
 
-        onSessionClosedForTest?.invoke(sessionSnapshot, allDeletionsSnapshot)
+        if (isTestMode) {
+            if (closeData.session.is_password_entry && closeData.session.vault_entry_id != null && !closeData.rawSecretToVault.isNullOrEmpty()) {
+                PasswordCaptureService.storeCapturedPassword(context, closeData.session.vault_entry_id, closeData.rawSecretToVault)
+            }
+            val dupCheckedSession = checkAndAssignDuplicateGroup(null, closeData.session)
+            val persistedSession = synchronized(engineLock) {
+                upsertTestCommittedSessionLocked(dupCheckedSession).also { added ->
+                    lastClosedSessionKey = closeData.sessionKey
+                    lastClosedSessionRowId = added.id
+                    lastClosedSessionTimestamp = closeData.session.end_timestamp
+                    lastClosedSessionFinalText = closeData.effectiveFullText
+                    lastClosedSessionLifecycleId = added.lifecycle_id
+                    if (!added.is_password_entry && closeData.session.status in setOf(STATUS_CLEARED_UNKNOWN, STATUS_SEND_FAILED_SUSPECTED, STATUS_DISCARDED, STATUS_SUBMITTED_QUERY)) {
+                        lastTerminalRowId = added.id
+                    }
+                    recordFieldLifecycleCacheLocked(
+                        key = closeData.sessionKey,
+                        lifecycleId = added.lifecycle_id,
+                        rowId = added.id,
+                        startTimestamp = added.start_timestamp,
+                        lastText = added.final_text,
+                        status = added.status,
+                        updatedAt = added.end_timestamp,
+                        isPasswordEntry = added.is_password_entry,
+                        vaultEntryId = added.vault_entry_id
+                    )
+                }
+            }
+            onSessionClosedForTest?.invoke(persistedSession, closeData.allDeletions)
+        }
 
-        IhDebug.log(
-            event = "closeSession",
-            sessionId = sessionSnapshot.start_timestamp,
-            charCounter = 0,
-            bufferLen = sessionSnapshot.final_text.length,
-            liveIndicesSize = 0,
-            deletionsSize = allDeletionsSnapshot.size,
-            pkg = sessionSnapshot.app_package,
-            extra = "status=$status rowId=${sessionSnapshot.id}"
-        )
+        if (!closeData.session.is_password_entry) {
+            IhDebug.log(
+                event = "closeSession",
+                sessionId = closeData.session.start_timestamp,
+                charCounter = 0,
+                bufferLen = closeData.session.final_text.length,
+                liveIndicesSize = 0,
+                deletionsSize = closeData.allDeletions.size,
+                pkg = closeData.session.app_package,
+                extra = "status=${closeData.session.status} rowId=${closeData.session.id} lifecycle=${closeData.session.lifecycle_id}"
+            )
+        }
 
         if (!isTestMode) {
             val appContext = context.applicationContext
-            val rowIdToUpdate = sessionSnapshot.id
-            scope.launch(ioDispatcher) {
-                try {
-                    val db = InputHistoryDatabase.getInstance(appContext)
-                    db.runInTransaction {
-                        val finalRowId = if (rowIdToUpdate == 0L) {
-                            db.inputHistoryDao().insertSession(sessionSnapshot)
-                        } else {
-                            db.inputHistoryDao().updateSession(sessionSnapshot)
-                            rowIdToUpdate
-                        }
-
-                        if (remainingDeletionsSnapshot.isNotEmpty()) {
-                            val events = remainingDeletionsSnapshot.map {
-                                DeletionEvent(
-                                    session_id = finalRowId,
-                                    char_or_word = it.char_or_word,
-                                    position = it.position,
-                                    deleted_at = it.deleted_at
-                                )
-                            }
-                            db.deletionEventDao().insertAll(events)
-                        }
-                    }
-                } catch (e: Exception) {
-                    if (BuildConfig.DEBUG) {
-                        Log.e("IHDBG", "Error saving input history session: ${e.message}", e)
+            enqueueDbTask {
+                if (closeData.session.is_password_entry && closeData.session.vault_entry_id != null && !closeData.rawSecretToVault.isNullOrEmpty()) {
+                    PasswordCaptureService.storeCapturedPassword(appContext, closeData.session.vault_entry_id, closeData.rawSecretToVault)
+                }
+                val db = InputHistoryDatabase.getInstance(appContext)
+                val finalRowId = persistCanonicalSessionToDb(
+                    db = db,
+                    rawSession = closeData.session,
+                    newDeletions = closeData.remainingDeletions,
+                    sessionToken = closeData.sessionToken,
+                    sessionKey = closeData.sessionKey,
+                    resyncAllDeletions = closeData.resyncAllDeletions
+                )
+                synchronized(engineLock) {
+                    val resolvedLifecycle = resolveCanonicalLifecycleIdLocked(closeData.session.lifecycle_id)
+                    lastClosedSessionKey = closeData.sessionKey
+                    lastClosedSessionRowId = finalRowId
+                    lastClosedSessionTimestamp = closeData.session.end_timestamp
+                    lastClosedSessionFinalText = closeData.effectiveFullText
+                    lastClosedSessionLifecycleId = resolvedLifecycle
+                    if (!closeData.session.is_password_entry && closeData.session.status in setOf(STATUS_CLEARED_UNKNOWN, STATUS_SEND_FAILED_SUSPECTED, STATUS_DISCARDED, STATUS_SUBMITTED_QUERY)) {
+                        lastTerminalRowId = finalRowId
                     }
                 }
             }
@@ -1060,26 +4325,102 @@ object InputHistoryRecordingEngine {
     private fun resetSessionState() {
         synchronized(engineLock) {
             cancelPendingEmpty()
+            pendingSnapshotJob?.cancel()
+            pendingSnapshotJob = null
+            pendingVersionDebounceJob?.cancel()
+            pendingVersionDebounceJob = null
             charCounter = 0
             workingBuffer?.clear()
             liveCharIndices.clear()
             pendingDeletions.clear()
             currentSessionRowId = 0L
+            currentCheckpointRowId = 0L
             persistedDeletionsCount = 0
+            needsDeletionResync = false
             isSequentialDeletion = false
             sawSelectionDelete = false
+            hadFullSelectionBeforeClear = false
+            isAccessibilitySessionActive = false
             liveState = LiveState.ACTIVE
             lastActionWasSubmit = false
             lastActionTimestamp = 0L
             lastKeystrokeTimestamp = 0L
             lastCheckpointKeystrokeCount = 0
             lastCheckpointTimestamp = 0L
+            lastVersionAt = 0L
+            lastVersionText = ""
+            lastTerminalNormalizedText = null
+            lastTerminalRowId = null
+            lastTerminalTimestamp = 0L
             initialText = ""
             composingText = ""
             cursorPosition = 0
             isSessionPaused = false
             sessionFieldKey = ""
+            currentUserId = null
+            currentAttributionConfidence = 1.0f
+            currentAttributionEvidence = null
+            currentFieldFingerprint = "legacy"
+            currentLifecycleId = "legacy"
+            mergedFromSessionId = 0L
+            mergedPrefixText = ""
+            isCurrentSessionPassword = false
+            currentVaultEntryId = null
+            currentFieldContext = null
+            currentRecipientContext = RecipientContext.UNKNOWN
+            currentImeMetadata = null
+            currentWindowId = -1
+            activeImeFieldKey = null
+            activeImeInputPackage = null
+            pendingSuppressedImeEdits.clear()
+            pendingImeWatchdogJob?.cancel()
+            pendingImeWatchdogJob = null
+            accessibilityTextConfirmedInSession = false
         }
+    }
+
+    private fun attachContextFieldsLocked(session: InputHistorySession, isPassword: Boolean): InputHistorySession {
+        if (isPassword) {
+            return session.copy(
+                field_type = CaptureDiagnostics.FieldClassification.UNKNOWN.name,
+                field_label = null,
+                field_hint = null,
+                field_resource_id = null,
+                field_confidence = 0f,
+                field_identity_status = CaptureDiagnostics.FieldIdentityStatus.UNAVAILABLE.name,
+                field_detection_source = CaptureDiagnostics.ContextDetectionSource.UNKNOWN.name,
+                recipient_type = RecipientType.UNKNOWN.name,
+                recipient_display_name = null,
+                recipient_username = null,
+                recipient_email = null,
+                recipient_confidence = RecipientConfidence.UNKNOWN.name,
+                recipient_source = RecipientSource.NONE.name,
+                context_last_verified_at = null
+            )
+        }
+        val fc = currentFieldContext
+        val rc = currentRecipientContext
+        val verifiedTs = maxOf(
+            fc?.lastConfirmedTimestamp ?: 0L,
+            rc.lastVerifiedAt
+        ).takeIf { it > 0L }
+
+        return session.copy(
+            field_type = (fc?.fieldType ?: CaptureDiagnostics.FieldClassification.UNKNOWN).name,
+            field_label = fc?.fieldLabel,
+            field_hint = fc?.fieldHint,
+            field_resource_id = fc?.viewIdName,
+            field_confidence = fc?.contextConfidence ?: 0f,
+            field_identity_status = (fc?.identityStatus ?: CaptureDiagnostics.FieldIdentityStatus.UNAVAILABLE).name,
+            field_detection_source = (fc?.detectionSource ?: CaptureDiagnostics.ContextDetectionSource.UNKNOWN).name,
+            recipient_type = rc.recipientType.name,
+            recipient_display_name = rc.displayName ?: rc.rawRecipientSummary,
+            recipient_username = rc.username,
+            recipient_email = rc.email,
+            recipient_confidence = rc.confidence.name,
+            recipient_source = rc.source.name,
+            context_last_verified_at = verifiedTs
+        )
     }
 
     private fun resolveAppLabel(context: Context, packageName: String): String {
@@ -1109,21 +4450,70 @@ object InputHistoryRecordingEngine {
     fun getWorkingBufferForTest(): String? = workingBuffer?.toString()
     fun getLiveIndicesCountForTest(): Int = liveCharIndices.size
     fun getPendingDeletionsCountForTest(): Int = pendingDeletions.size
+    fun getPendingDeletionsForTest(): List<PendingDeletion> = synchronized(engineLock) { ArrayList(pendingDeletions) }
     fun isSequentialDeletionForTest(): Boolean = isSequentialDeletion
+    fun closeSessionForTest(context: Context, status: String) = closeSession(context, status)
 
     fun resetForTests() {
         resetSessionState()
         isRecordingActive = false
+        isAccessibilityServiceConnected = false
+        isAccessibilitySessionActive = false
+        isIncognitoImeActive = false
+        hadFullSelectionBeforeClear = false
+        needsDeletionResync = false
         workingBuffer = null
         onSessionClosedForTest = null
         onCheckpointSavedForTest = null
+        onVersionCommittedForTest = null
+        onSnapshotCommittedForTest = null
+        testCommittedSessions.clear()
         currentSessionRowId = 0L
+        currentCheckpointRowId = 0L
         persistedDeletionsCount = 0
         emptyCheckDelayMs = 0L
+        snapshotGracePeriodMs = 0L
         isTestMode = true
         testRecordInputHistory = true
         testPauseSessionsOnFinish = false
-        testBlockedPackages = emptySet()
+        recentPackageRing.clear()
+        currentInputBinding = null
+        testSpy = null
+        lastAuditPath = ""
+        lastAuditTextDelta = ""
+        lastAuditShadowText = ""
+        lastAuditSessionKey = ""
+        driftHistory.clear()
+        lastTerminalNormalizedText = null
+        lastTerminalRowId = null
+        lastTerminalTimestamp = 0L
+        currentLifecycleId = "legacy"
+        lastClosedSessionKey = ""
+        lastClosedSessionRowId = 0L
+        lastClosedSessionTimestamp = 0L
+        lastClosedSessionFinalText = ""
+        lastClosedSessionLifecycleId = ""
+        mergedFromSessionId = 0L
+        mergedPrefixText = ""
+        currentFieldContext = null
+        currentRecipientContext = RecipientContext.UNKNOWN
+        currentImeMetadata = null
+        currentWindowId = -1
+        activeImeFieldKey = null
+        activeImeInputPackage = null
+        lastImeStartInputAtMs = 0L
+        lastAccessibilityStartAtMs = 0L
+        accessibilityTextConfirmedInSession = false
+        imeWatchdogDelayMs = 350L
+        synchronized(engineLock) {
+            fieldLifecycleCache.clear()
+            lifecycleAliasMap.clear()
+            pendingSuppressedImeEdits.clear()
+            pendingImeWatchdogJob?.cancel()
+            pendingImeWatchdogJob = null
+            activeSessionToken++
+            hasCompactedOnStartup = false
+        }
         mainDispatcher = Dispatchers.Main
         ioDispatcher = Dispatchers.IO
     }

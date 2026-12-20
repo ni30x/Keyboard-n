@@ -2,11 +2,6 @@ package org.fossify.keyboard.adapters
 
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.BackgroundColorSpan
-import android.text.style.ForegroundColorSpan
-import android.text.style.StrikethroughSpan
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
@@ -15,7 +10,10 @@ import org.fossify.keyboard.R
 import org.fossify.keyboard.databinding.ItemTimeBlockAppGroupBinding
 import org.fossify.keyboard.databinding.ItemTimeBlockHeaderBinding
 import org.fossify.keyboard.databinding.ItemTimeBlockSessionBinding
+import org.fossify.keyboard.helpers.InputContextDisplayHelper
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
+import org.fossify.keyboard.helpers.SessionDeletionUiHelper
+import org.fossify.keyboard.helpers.SessionDeletionUiState
 import org.fossify.keyboard.models.SessionWithDeletions
 import org.fossify.keyboard.models.TimeBlockedItem
 import java.text.SimpleDateFormat
@@ -23,7 +21,12 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+class TimeBlockedHistoryAdapter(
+    private val onCorrectionRequested: ((sessionIds: List<Long>, currentPkg: String) -> Unit)? = null,
+    private val onDeleteSessionRequested: ((session: org.fossify.keyboard.models.InputHistorySession) -> Unit)? = null,
+    private val onRevealPasswordRequested: ((session: org.fossify.keyboard.models.InputHistorySession, currentlyRevealed: Boolean) -> Unit)? = null,
+    private val onCopyPasswordRequested: ((session: org.fossify.keyboard.models.InputHistorySession) -> Unit)? = null
+) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     companion object {
         private const val TYPE_HEADER = 1
@@ -32,13 +35,94 @@ class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(
     }
 
     private var rawSessions: List<SessionWithDeletions> = emptyList()
+    private var newestFirst: Boolean = true
     private val displayItems = ArrayList<TimeBlockedItem>()
     private val expandedKeys = HashSet<String>()
+    private val revealedSecrets = HashMap<String, String>()
+    private val deletionUiState = SessionDeletionUiState()
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private var highlightedDuplicateGroupId: String? = null
+
+    fun setPasswordRevealed(vaultEntryId: String, plaintext: String?) {
+        if (vaultEntryId.isEmpty()) return
+        if (plaintext == null) {
+            revealedSecrets.remove(vaultEntryId)
+        } else {
+            revealedSecrets[vaultEntryId] = plaintext
+        }
+        safeNotifyDataSetChanged()
+    }
+
+    fun clearRevealedSecrets() {
+        if (revealedSecrets.isNotEmpty()) {
+            revealedSecrets.clear()
+            safeNotifyDataSetChanged()
+        }
+    }
 
     fun setSessions(sessions: List<SessionWithDeletions>) {
+        setSessions(sessions, newestFirst)
+    }
+
+    fun setSessions(sessions: List<SessionWithDeletions>, newestFirst: Boolean) {
+        this.newestFirst = newestFirst
         rawSessions = sessions
         rebuildDisplayItems()
+    }
+
+    private fun SessionWithDeletions.activityTime(): Long {
+        return maxOf(session.end_timestamp, session.start_timestamp)
+    }
+
+    internal fun getDisplayItemsForTest(): List<TimeBlockedItem> = displayItems.toList()
+
+    internal fun setExpandedForTest(blockIndex: Int, appPackage: String, expanded: Boolean) {
+        val key = "$blockIndex:$appPackage"
+        if (expanded) {
+            expandedKeys.add(key)
+        } else {
+            expandedKeys.remove(key)
+        }
+        rebuildDisplayItems()
+    }
+
+    private fun resolvePackageLabel(context: android.content.Context, packageName: String, fallbackLabel: String): String {
+        return try {
+            val pm = context.packageManager
+            val info = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(packageName, android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, 0)
+            }
+            pm.getApplicationLabel(info).toString()
+        } catch (_: Exception) {
+            fallbackLabel
+        }
+    }
+
+    private fun deduplicateByLifecycle(sessions: List<SessionWithDeletions>): List<SessionWithDeletions> {
+        val byLifecycle = LinkedHashMap<String, SessionWithDeletions>()
+        val result = ArrayList<SessionWithDeletions>(sessions.size)
+        for (item in sessions) {
+            val lid = item.session.lifecycle_id
+            if (lid.isEmpty() || lid == "legacy") {
+                result.add(item)
+            } else {
+                val existing = byLifecycle[lid]
+                if (existing == null) {
+                    byLifecycle[lid] = item
+                } else {
+                    val itemTime = item.activityTime()
+                    val existingTime = existing.activityTime()
+                    if (itemTime > existingTime || (itemTime == existingTime && item.session.id > existing.session.id)) {
+                        byLifecycle[lid] = item
+                    }
+                }
+            }
+        }
+        result.addAll(byLifecycle.values)
+        return result
     }
 
     private fun rebuildDisplayItems() {
@@ -48,24 +132,30 @@ class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(
             return
         }
 
+        val canonicalSessions = deduplicateByLifecycle(rawSessions)
         val cal = Calendar.getInstance()
-        // Group by 2-hour block (0..11)
-        val sessionsByBlock = rawSessions.groupBy { sessionWithDeletions ->
-            cal.timeInMillis = sessionWithDeletions.session.start_timestamp
+        // Group by 2-hour block (0..11) using latest update/activity timestamp
+        val sessionsByBlock = canonicalSessions.groupBy { sessionWithDeletions ->
+            cal.timeInMillis = sessionWithDeletions.activityTime()
             val hour = cal.get(Calendar.HOUR_OF_DAY)
             hour / 2
         }
 
-        // Sort blocks chronologically
-        val sortedBlocks = sessionsByBlock.keys.sorted()
+        // Sort blocks by newest-first or oldest-first
+        val sortedBlocks = if (newestFirst) {
+            sessionsByBlock.keys.sortedDescending()
+        } else {
+            sessionsByBlock.keys.sorted()
+        }
+
         for (blockIndex in sortedBlocks) {
             val blockSessions = sessionsByBlock[blockIndex] ?: continue
             val startHour = blockIndex * 2
             val endHour = startHour + 2
             val blockLabel = String.format("%02d:00 - %02d:00", startHour, endHour)
 
-            // Group by app_package inside block
-            val appGroups = blockSessions.groupBy { it.session.app_package }
+            // Group by COALESCE(effective_package_name, app_package) inside block
+            val appGroups = blockSessions.groupBy { it.session.effective_package_name ?: it.session.app_package }
 
             displayItems.add(
                 TimeBlockedItem.TimeBlockHeader(
@@ -76,11 +166,39 @@ class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(
                 )
             )
 
-            // Sort apps alphabetically or by label
-            val sortedPackages = appGroups.keys.sorted()
+            // Sort app groups by newest update time (when newestFirst) or oldest time
+            val sortedPackages = if (newestFirst) {
+                appGroups.entries
+                    .sortedWith(
+                        compareByDescending<Map.Entry<String, List<SessionWithDeletions>>> { entry ->
+                            entry.value.maxOfOrNull { it.activityTime() } ?: 0L
+                        }.thenBy { it.key }
+                    )
+                    .map { it.key }
+            } else {
+                appGroups.entries
+                    .sortedWith(
+                        compareBy<Map.Entry<String, List<SessionWithDeletions>>> { entry ->
+                            entry.value.minOfOrNull { it.activityTime() } ?: Long.MAX_VALUE
+                        }.thenBy { it.key }
+                    )
+                    .map { it.key }
+            }
+
             for (pkg in sortedPackages) {
-                val groupSessions = appGroups[pkg] ?: continue
-                val appLabel = groupSessions.firstOrNull()?.session?.app_label ?: pkg
+                val rawGroupSessions = appGroups[pkg] ?: continue
+                val groupSessions = if (newestFirst) {
+                    rawGroupSessions.sortedWith(
+                        compareByDescending<SessionWithDeletions> { it.activityTime() }
+                            .thenByDescending { it.session.id }
+                    )
+                } else {
+                    rawGroupSessions.sortedWith(
+                        compareBy<SessionWithDeletions> { it.activityTime() }
+                            .thenBy { it.session.id }
+                    )
+                }
+                val fallbackLabel = groupSessions.firstOrNull()?.session?.app_label ?: pkg
                 val expandKey = "$blockIndex:$pkg"
                 val isExpanded = expandedKeys.contains(expandKey)
 
@@ -88,9 +206,10 @@ class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(
                     TimeBlockedItem.AppGroup(
                         blockIndex = blockIndex,
                         appPackage = pkg,
-                        appLabel = appLabel,
+                        appLabel = fallbackLabel,
                         sessionCount = groupSessions.size,
-                        isExpanded = isExpanded
+                        isExpanded = isExpanded,
+                        sessions = groupSessions
                     )
                 )
 
@@ -172,13 +291,75 @@ class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(
     ) : RecyclerView.ViewHolder(binding.root) {
 
         fun bind(item: TimeBlockedItem.AppGroup) {
-            binding.appGroupLabel.text = item.appLabel
-            binding.appGroupPackage.text = item.appPackage
+            val context = binding.root.context
+            val resolvedLabel = resolvePackageLabel(context, item.appPackage, item.appLabel)
+
+            val isCorrected = item.sessions.any { it.session.corrected_at != null }
+            val minConfidence = item.sessions.map { it.session.attribution_confidence }.minOrNull() ?: 1.0f
+
+            when {
+                isCorrected -> {
+                    binding.appGroupLabel.text = resolvedLabel
+                    binding.appGroupPackage.text = item.appPackage
+                    binding.appGroupAttributionBadge.visibility = android.view.View.VISIBLE
+                    binding.appGroupAttributionBadge.text = "corrected"
+                    binding.appGroupAttributionBadge.background = GradientDrawable().apply {
+                        cornerRadius = 16f
+                        setColor(Color.parseColor("#150288D1"))
+                        setStroke(1, Color.parseColor("#0288D1"))
+                    }
+                    binding.appGroupAttributionBadge.setTextColor(Color.parseColor("#0277BD"))
+
+                    binding.appGroupChangeButton.visibility = android.view.View.VISIBLE
+                    binding.appGroupChangeButton.text = "Change"
+                }
+                minConfidence < 0.5f -> {
+                    val isSystemOrUnknown = item.appPackage == "com.android.systemui" || item.appPackage == "unknown"
+                    binding.appGroupLabel.text = if (isSystemOrUnknown) "Unattributed" else resolvedLabel
+                    binding.appGroupPackage.text = item.appPackage
+                    binding.appGroupAttributionBadge.visibility = android.view.View.VISIBLE
+                    binding.appGroupAttributionBadge.text = "unattributed"
+                    binding.appGroupAttributionBadge.background = GradientDrawable().apply {
+                        cornerRadius = 16f
+                        setColor(Color.parseColor("#15FF9800"))
+                        setStroke(1, Color.parseColor("#FF9800"))
+                    }
+                    binding.appGroupAttributionBadge.setTextColor(Color.parseColor("#E65100"))
+
+                    binding.appGroupChangeButton.visibility = android.view.View.VISIBLE
+                    binding.appGroupChangeButton.text = "Assign app"
+                }
+                minConfidence < 0.9f -> {
+                    binding.appGroupLabel.text = resolvedLabel
+                    binding.appGroupPackage.text = item.appPackage
+                    binding.appGroupAttributionBadge.visibility = android.view.View.VISIBLE
+                    binding.appGroupAttributionBadge.text = "likely $resolvedLabel"
+                    binding.appGroupAttributionBadge.background = GradientDrawable().apply {
+                        cornerRadius = 16f
+                        setColor(Color.parseColor("#1578909C"))
+                        setStroke(1, Color.parseColor("#78909C"))
+                    }
+                    binding.appGroupAttributionBadge.setTextColor(Color.parseColor("#546E7A"))
+
+                    binding.appGroupChangeButton.visibility = android.view.View.VISIBLE
+                    binding.appGroupChangeButton.text = "Change"
+                }
+                else -> {
+                    binding.appGroupLabel.text = resolvedLabel
+                    binding.appGroupPackage.text = item.appPackage
+                    binding.appGroupAttributionBadge.visibility = android.view.View.GONE
+                    binding.appGroupChangeButton.visibility = android.view.View.GONE
+                }
+            }
+
+            binding.appGroupChangeButton.setOnClickListener {
+                val sessionIds = item.sessions.map { it.session.id }.filter { it != 0L }
+                onCorrectionRequested?.invoke(sessionIds, item.appPackage)
+            }
 
             val sessionText = if (item.sessionCount == 1) "1 session" else "${item.sessionCount} sessions"
             binding.appGroupCountBadge.text = sessionText
 
-            val context = binding.root.context
             val primaryColor = context.getProperPrimaryColor()
 
             val badgeDrawable = GradientDrawable().apply {
@@ -217,18 +398,16 @@ class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(
             val session = sessionWithDeletions.session
             val deletions = sessionWithDeletions.deletions
 
-            // Exact time
-            binding.sessionTime.text = timeFormat.format(Date(session.start_timestamp))
-
-            // Deletions count
-            val delCount = deletions.size
-            binding.sessionDeletionsCount.text = when (delCount) {
-                0 -> "No deletions"
-                1 -> "1 deletion"
-                else -> "$delCount deletions"
+            // Exact activity/update time (with edited indicator when updated significantly later)
+            val activityTs = sessionWithDeletions.activityTime()
+            val formattedTime = timeFormat.format(Date(activityTs))
+            binding.sessionTime.text = if (session.end_timestamp - session.start_timestamp >= 60_000L) {
+                "$formattedTime (edited)"
+            } else {
+                formattedTime
             }
 
-            // Status badge styling supporting all statuses (Phase 3.1 honest statuses and legacy values)
+            // Status badge styling supporting all statuses
             val (badgeText, badgeStrokeColor, badgeBgColor, badgeTextColor) = when (session.status) {
                 InputHistoryRecordingEngine.STATUS_SENT, "0", "COMPLETED" -> {
                     StatusBadgeStyle("SENT", Color.parseColor("#4CAF50"), Color.parseColor("#224CAF50"), Color.parseColor("#388E3C"))
@@ -248,6 +427,15 @@ class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(
                 InputHistoryRecordingEngine.STATUS_DRAFT -> {
                     StatusBadgeStyle("DRAFT", Color.parseColor("#FFB300"), Color.parseColor("#22FFB300"), Color.parseColor("#FF8F00"))
                 }
+                InputHistoryRecordingEngine.STATUS_SEND_FAILED_SUSPECTED -> {
+                    StatusBadgeStyle("FAILED (SUSPECTED)", Color.parseColor("#F4511E"), Color.parseColor("#22F4511E"), Color.parseColor("#E64A19"))
+                }
+                InputHistoryRecordingEngine.STATUS_SUBMITTED_QUERY -> {
+                    StatusBadgeStyle("SUBMITTED QUERY", Color.parseColor("#009688"), Color.parseColor("#22009688"), Color.parseColor("#00796B"))
+                }
+                InputHistoryRecordingEngine.STATUS_RETRY_SUSPECTED -> {
+                    StatusBadgeStyle("RETRY (SUSPECTED)", Color.parseColor("#FFC107"), Color.parseColor("#22FFC107"), Color.parseColor("#FFA000"))
+                }
                 "ACTIVE", "PENDING_EMPTY" -> {
                     StatusBadgeStyle("OLD ENTRY", Color.parseColor("#9E9E9E"), Color.parseColor("#229E9E9E"), Color.parseColor("#616161"))
                 }
@@ -266,44 +454,165 @@ class TimeBlockedHistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>(
             binding.sessionStatusBadge.background = badgeDrawable
             binding.sessionStatusBadge.setTextColor(badgeTextColor)
 
-            // Content box with non-destructive strike-through red deleted spans and NO reflow
-            val fullText = session.final_text
-            if (fullText.isEmpty()) {
-                binding.sessionContentText.text = "(empty session)"
-                binding.sessionContentText.alpha = 0.5f
+            // Phase 5: Snapshot / Checkpoint indicator badge
+            when (session.record_kind) {
+                InputHistoryRecordingEngine.RECORD_KIND_SNAPSHOT -> {
+                    binding.sessionSnapshotBadge.visibility = android.view.View.VISIBLE
+                    binding.sessionSnapshotBadge.text = "SNAPSHOT"
+                    binding.sessionSnapshotBadge.background = GradientDrawable().apply {
+                        cornerRadius = 16f
+                        setColor(Color.parseColor("#1578909C"))
+                        setStroke(1, Color.parseColor("#78909C"))
+                    }
+                    binding.sessionSnapshotBadge.setTextColor(Color.parseColor("#546E7A"))
+                }
+                InputHistoryRecordingEngine.RECORD_KIND_CHECKPOINT -> {
+                    binding.sessionSnapshotBadge.visibility = android.view.View.VISIBLE
+                    binding.sessionSnapshotBadge.text = "CHECKPOINT"
+                    binding.sessionSnapshotBadge.background = GradientDrawable().apply {
+                        cornerRadius = 16f
+                        setColor(Color.parseColor("#159C27B0"))
+                        setStroke(1, Color.parseColor("#9C27B0"))
+                    }
+                    binding.sessionSnapshotBadge.setTextColor(Color.parseColor("#7B1FA2"))
+                }
+                else -> {
+                    binding.sessionSnapshotBadge.visibility = android.view.View.GONE
+                }
+            }
+
+            // Phase 6: Lifecycle indicator badge (↳ Lifecycle #... (retry of #...))
+            val lifecycleId = session.lifecycle_id
+            if (!lifecycleId.isNullOrEmpty() && lifecycleId != "legacy") {
+                binding.sessionLifecycleBadge.visibility = android.view.View.VISIBLE
+                val shortId = if (lifecycleId.length > 8) lifecycleId.take(8) else lifecycleId
+                val label = if (session.retry_of != null) {
+                    "↳ Lifecycle #$shortId (retry of #${session.retry_of})"
+                } else {
+                    "↳ Lifecycle #$shortId"
+                }
+                binding.sessionLifecycleBadge.text = label
             } else {
-                binding.sessionContentText.alpha = 1.0f
-                val spannable = SpannableStringBuilder(fullText)
-                val redColor = Color.parseColor("#E53935")
-                val redBgColor = Color.parseColor("#26E53935")
+                binding.sessionLifecycleBadge.visibility = android.view.View.GONE
+            }
 
-                for (deletion in deletions) {
-                    val start = deletion.position
-                    val len = deletion.char_or_word.length
-                    val end = (start + len).coerceAtMost(fullText.length)
+            val contextSummary = InputContextDisplayHelper.formatSessionContext(binding.root.context, session)
+            if (contextSummary != null) {
+                binding.sessionContextSummary.visibility = android.view.View.VISIBLE
+                binding.sessionContextSummary.text = contextSummary
+            } else {
+                binding.sessionContextSummary.visibility = android.view.View.GONE
+                binding.sessionContextSummary.text = ""
+            }
 
-                    if (start in 0 until fullText.length && end > start) {
-                        spannable.setSpan(
-                            ForegroundColorSpan(redColor),
-                            start,
-                            end,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
-                        spannable.setSpan(
-                            StrikethroughSpan(),
-                            start,
-                            end,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
-                        spannable.setSpan(
-                            BackgroundColorSpan(redBgColor),
-                            start,
-                            end,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
+            // Phase 7: Suspected duplicate badge and group highlighting
+            val duplicateGroupId = session.duplicate_group_id
+            if (!duplicateGroupId.isNullOrEmpty()) {
+                binding.sessionDuplicateBadge.visibility = android.view.View.VISIBLE
+                binding.sessionDuplicateActionRow.visibility = android.view.View.VISIBLE
+                binding.btnDeleteDuplicate.setOnClickListener {
+                    onDeleteSessionRequested?.invoke(session)
+                }
+                val isHighlighted = (duplicateGroupId == highlightedDuplicateGroupId)
+                binding.sessionDuplicateBadge.background = GradientDrawable().apply {
+                    cornerRadius = 16f
+                    if (isHighlighted) {
+                        setColor(Color.parseColor("#339C27B0"))
+                        setStroke(2, Color.parseColor("#9C27B0"))
+                    } else {
+                        setColor(Color.parseColor("#15FF9800"))
+                        setStroke(1, Color.parseColor("#FF9800"))
                     }
                 }
-                binding.sessionContentText.text = spannable
+                binding.sessionDuplicateBadge.setTextColor(
+                    if (isHighlighted) Color.parseColor("#7B1FA2") else Color.parseColor("#E65100")
+                )
+
+                if (isHighlighted) {
+                    binding.root.setStrokeColor(Color.parseColor("#9C27B0"))
+                    binding.root.strokeWidth = 4
+                } else {
+                    binding.root.setStrokeColor(Color.parseColor("#30888888"))
+                    binding.root.strokeWidth = 1
+                }
+
+                binding.sessionDuplicateBadge.setOnClickListener {
+                    highlightedDuplicateGroupId = if (highlightedDuplicateGroupId == duplicateGroupId) null else duplicateGroupId
+                    safeNotifyDataSetChanged()
+                }
+            } else {
+                binding.sessionDuplicateBadge.visibility = android.view.View.GONE
+                binding.sessionDuplicateActionRow.visibility = android.view.View.GONE
+                binding.root.setStrokeColor(Color.parseColor("#30888888"))
+                binding.root.strokeWidth = 1
+            }
+
+            // Password Entry (BETA) masking and action controls
+            val vaultId = session.vault_entry_id
+            val isPasswordEntry = session.is_password_entry
+            if (isPasswordEntry) {
+                binding.sessionDeletionsCount.text = binding.root.context.getString(R.string.history_no_edits)
+                binding.sessionDeletionsCount.alpha = 0.6f
+                binding.sessionDeletionsCount.background = null
+                binding.sessionDeletionsCount.setOnClickListener(null)
+                binding.sessionDeletionsCount.isClickable = false
+                binding.btnToggleShowDeleted.visibility = android.view.View.GONE
+                binding.btnToggleShowDeleted.setOnClickListener(null)
+
+                binding.sessionPasswordBadge.visibility = android.view.View.VISIBLE
+                binding.sessionPasswordBadge.background = GradientDrawable().apply {
+                    cornerRadius = 16f
+                    setColor(Color.parseColor("#1AE91E63"))
+                    setStroke(1, Color.parseColor("#E91E63"))
+                }
+                binding.sessionPasswordBadge.setTextColor(Color.parseColor("#C2185B"))
+
+                binding.sessionPasswordActionRow.visibility = android.view.View.VISIBLE
+                val revealedText = if (!vaultId.isNullOrEmpty()) revealedSecrets[vaultId] else null
+                val isRevealed = revealedText != null
+
+                binding.btnToggleShowPassword.setText(if (isRevealed) R.string.hide_password else R.string.show_password)
+                binding.btnToggleShowPassword.setIconResource(
+                    if (isRevealed) R.drawable.ic_visibility_off_vector else R.drawable.ic_visibility_vector
+                )
+                binding.btnToggleShowPassword.setOnClickListener {
+                    onRevealPasswordRequested?.invoke(session, isRevealed)
+                }
+                binding.btnCopyPassword.setOnClickListener {
+                    onCopyPasswordRequested?.invoke(session)
+                }
+
+                binding.sessionContentText.alpha = 1.0f
+                if (isRevealed) {
+                    binding.sessionContentText.setTextIsSelectable(true)
+                    binding.sessionContentText.text = revealedText
+                    binding.sessionContentText.contentDescription = revealedText
+                } else {
+                    binding.sessionContentText.setTextIsSelectable(false)
+                    binding.sessionContentText.text = org.fossify.keyboard.helpers.HistorySecurityManager.MASKED_PASSWORD_PLACEHOLDER
+                    binding.sessionContentText.contentDescription =
+                        binding.root.context.getString(R.string.password_entry_badge)
+                }
+            } else {
+                binding.sessionPasswordBadge.visibility = android.view.View.GONE
+                binding.sessionPasswordActionRow.visibility = android.view.View.GONE
+
+                SessionDeletionUiHelper.bindNonPasswordSession(
+                    views = SessionDeletionUiHelper.Views(
+                        deletionsCountView = binding.sessionDeletionsCount,
+                        contentTextView = binding.sessionContentText,
+                        toggleShowDeletedButton = binding.btnToggleShowDeleted
+                    ),
+                    session = session,
+                    deletions = deletions,
+                    uiState = deletionUiState,
+                    onRequestRebind = {
+                        val pos = bindingAdapterPosition
+                        if (pos != RecyclerView.NO_POSITION) {
+                            notifyItemChanged(pos)
+                        }
+                    }
+                )
             }
         }
     }

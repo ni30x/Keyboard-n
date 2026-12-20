@@ -123,9 +123,34 @@ class Config(context: Context) : BaseConfig(context) {
         get() = prefs.getInt(HISTORY_RETENTION_DAYS, 0)
         set(days) = prefs.edit().putInt(HISTORY_RETENTION_DAYS, days).apply()
 
+    fun isRetentionAcknowledged(days: Int): Boolean {
+        if (days == 0) return true
+        return prefs.getBoolean("retention_acknowledged_$days", false)
+    }
+
+    fun setRetentionAcknowledged(days: Int) {
+        prefs.edit().putBoolean("retention_acknowledged_$days", true).apply()
+    }
+
     var historyLockEnabled: Boolean
         get() = prefs.getBoolean(HISTORY_LOCK_ENABLED, false)
         set(enabled) = prefs.edit().putBoolean(HISTORY_LOCK_ENABLED, enabled).apply()
+
+    var betaFeaturesEnabled: Boolean
+        get() = prefs.getBoolean(BETA_FEATURES_ENABLED, false)
+        set(enabled) = prefs.edit().putBoolean(BETA_FEATURES_ENABLED, enabled).apply()
+
+    var passwordCaptureBetaSettingEnabled: Boolean
+        get() = prefs.getBoolean(ENABLE_PASSWORD_CAPTURE_BETA, false)
+        set(enabled) = prefs.edit().putBoolean(ENABLE_PASSWORD_CAPTURE_BETA, enabled).apply()
+
+    var passwordCaptureConsentAccepted: Boolean
+        get() = prefs.getBoolean(PASSWORD_CAPTURE_CONSENT_ACCEPTED, false)
+        set(accepted) = prefs.edit().putBoolean(PASSWORD_CAPTURE_CONSENT_ACCEPTED, accepted).apply()
+
+    var fingerprintUnlockEnabled: Boolean
+        get() = prefs.getBoolean(FINGERPRINT_UNLOCK_ENABLED, false)
+        set(enabled) = prefs.edit().putBoolean(FINGERPRINT_UNLOCK_ENABLED, enabled).apply()
 
     var selectedLanguages: MutableSet<Int>
         get() {

@@ -77,12 +77,15 @@ class MyKeyboard {
         const val KEY_ROLE_TOOLS = "tools"
 
         // Gboard layout geometry constants (dp)
-        const val KEY_HEIGHT_DP = 47f
-        const val ROW_GAP_DP = 12f
+        const val KEY_HEIGHT_DP = 47.7f
+        const val BOTTOM_KEY_HEIGHT_DP = 48.3f
+        const val ROW_GAP_DP = 11.3f
         const val ROW_PITCH_DP = 59f
         const val TOP_PADDING_DP = 10f
-        const val GAP_BELOW_ROW4_DP = 12f
-        const val KEY_INSET_H_DP = 3f
+        const val GAP_BELOW_ROW4_DP = 10.7f
+        const val KEY_SIDE_PADDING_DP = 4.5f
+        const val KEY_INSET_H_DP = 2.7f
+        const val KEY_GAP_H_DP = 5.4f
         const val TOOLBAR_H_DP = 44f
         const val BOTTOM_STRIP_H_DP = 0f
         const val TOTAL_KEYBOARD_H_DP = 338f
@@ -308,6 +311,8 @@ class MyKeyboard {
         }
     }
 
+    internal constructor()
+
     /**
      * Creates a keyboard from the given xml key layout file. Weeds out rows that have a keyboard mode defined but don't match the specified mode.
      * @param context the application or service context
@@ -466,7 +471,17 @@ class MyKeyboard {
         applyGboardLayout(context)
     }
 
-    private fun applyGboardLayout(context: Context) {
+    internal data class GboardLayoutParams(
+        val keyHeight: Int,
+        val bottomKeyHeight: Int,
+        val rowPitch: Int,
+        val topPadding: Int,
+        val gapBelowRow4: Int,
+        val sideMargin: Int,
+        val visibleGap: Int
+    )
+
+    internal fun applyGboardLayout(context: Context) {
         if (mRows.isEmpty() || mKeys.isNullOrEmpty()) return
         val activeRows = mRows.filterNotNull().filter { it.mKeys.isNotEmpty() }
         if (activeRows.isEmpty()) return
@@ -514,168 +529,231 @@ class MyKeyboard {
 
         val res = context.resources
         val keyHeight = (res.getDimension(R.dimen.key_height) * mKeyboardHeightMultiplier).roundToInt()
-        val rowGap = (res.getDimension(R.dimen.row_gap) * mKeyboardHeightMultiplier).roundToInt()
-        val rowPitch = keyHeight + rowGap
+        val bottomKeyHeight = (res.getDimension(R.dimen.bottom_key_height) * mKeyboardHeightMultiplier).roundToInt()
+        val rowPitch = (res.getDimension(R.dimen.row_pitch) * mKeyboardHeightMultiplier).roundToInt()
         val topPadding = (res.getDimension(R.dimen.keyboard_top_padding) * mKeyboardHeightMultiplier).roundToInt()
-        val keyInsetH = res.getDimension(R.dimen.key_inset_horizontal).roundToInt()
         val gapBelowRow4 = (res.getDimension(R.dimen.gap_below_row4) * mKeyboardHeightMultiplier).roundToInt()
 
-        // Letter key slot width S = exactly 10% of keyboard width (width / 10)
-        val slotWidth = mDisplayWidth / 10f
-        val visibleKeyWidth = (slotWidth - 2 * keyInsetH).roundToInt()
-        val visibleGap = 2 * keyInsetH // 6dp
+        val sideMargin = minOf(
+            res.getDimension(R.dimen.keyboard_side_padding).roundToInt(),
+            (mDisplayWidth * 0.015f).roundToInt()
+        ).coerceAtLeast(1)
+        val visibleGap = minOf(
+            res.getDimension(R.dimen.key_gap_horizontal).roundToInt(),
+            (mDisplayWidth * 0.016f).roundToInt()
+        ).coerceAtLeast(1)
 
+        applyGboardMetrics(
+            activeRows = activeRows,
+            displayWidth = mDisplayWidth,
+            params = GboardLayoutParams(
+                keyHeight = keyHeight,
+                bottomKeyHeight = bottomKeyHeight,
+                rowPitch = rowPitch,
+                topPadding = topPadding,
+                gapBelowRow4 = gapBelowRow4,
+                sideMargin = sideMargin,
+                visibleGap = visibleGap
+            )
+        )
+    }
+
+    internal fun applyGboardMetrics(
+        activeRows: List<Row>,
+        displayWidth: Int,
+        params: GboardLayoutParams
+    ) {
+        if (activeRows.isEmpty() || displayWidth <= 0) return
+
+        val sideMargin = params.sideMargin.coerceAtLeast(0)
+        val visibleGap = params.visibleGap.coerceAtLeast(1)
+        val usableWidth = (displayWidth - 2 * sideMargin).coerceAtLeast(10)
+        val normalKeyWidthF = (usableWidth - 9f * visibleGap) / 10f
+        val normalKeyWidth = normalKeyWidthF.roundToInt().coerceAtLeast(1)
+
+        // Standard Shift & Backspace / ?123 & Enter widths derived from 7-middle-key Row 3
+        val remainingEdges7 = (usableWidth - 7f * normalKeyWidthF - 8f * visibleGap).coerceAtLeast(normalKeyWidthF * 2f)
+        val standardShiftWidth = (remainingEdges7 / 2f).toInt().coerceAtLeast(1)
+        val standardZStart = sideMargin + standardShiftWidth + visibleGap
+        val standardMEnd = (standardZStart + 7f * normalKeyWidthF + 6f * visibleGap).roundToInt()
+        val standardBackspaceWidth = ((displayWidth - sideMargin) - (standardMEnd + visibleGap))
+            .coerceAtLeast(standardShiftWidth)
+
+        var maxBottomY = params.topPadding
         for ((rowIndex, row) in activeRows.withIndex()) {
             val keys = row.mKeys
             if (keys.isEmpty()) continue
-            row.defaultHeight = keyHeight
-            val rowY = topPadding + rowIndex * rowPitch
-
             val hasSpace = keys.any { it.code == KEYCODE_SPACE }
             val hasShiftOrDelete = keys.any { it.code == KEYCODE_SHIFT || it.code == KEYCODE_DELETE }
+            val rowHeight = if (hasSpace) params.bottomKeyHeight else params.keyHeight
+            row.defaultHeight = rowHeight
+            val rowY = params.topPadding + rowIndex * params.rowPitch
+            if (rowY + rowHeight > maxBottomY) {
+                maxBottomY = rowY + rowHeight
+            }
 
             when {
-                // Row 4: Spacebar row (?123 = 55dp visible, @ = 35dp, emoji = 35dp, Space = 157dp fills remaining, . = 35dp, Enter = 55dp visible)
+                // Row 4 (Bottom Spacebar row): ?123 matches Shift, Period/@/Emoji match normal keys, Enter matches Backspace, Space fills middle
                 hasSpace -> {
                     val spaceIndex = keys.indexOfFirst { it.code == KEYCODE_SPACE }
                     val keysBeforeSpace = keys.subList(0, spaceIndex)
                     val keysAfterSpace = keys.subList(spaceIndex + 1, keys.size)
 
-                    var curSlotX = 0f
-                    for (key in keysBeforeSpace) {
-                        val keySlotW = when (key.code) {
-                            KEYCODE_MODE_CHANGE, KEYCODE_SYMBOLS_MODE_CHANGE -> 1.5f * slotWidth
-                            else -> 1f * slotWidth
-                        }
-                        val slotLeft = curSlotX.roundToInt()
-                        val slotRight = (curSlotX + keySlotW).roundToInt()
-                        key.x = slotLeft + keyInsetH
-                        key.width = (slotRight - slotLeft) - (2 * keyInsetH)
+                    var leftCurX = sideMargin
+                    for ((idx, key) in keysBeforeSpace.withIndex()) {
+                        val isLeftEdgeModeKey = idx == 0 && (
+                            key.code == KEYCODE_MODE_CHANGE || key.code == KEYCODE_SYMBOLS_MODE_CHANGE
+                        )
+                        val keyW = if (isLeftEdgeModeKey) standardShiftWidth else normalKeyWidth
+                        key.x = leftCurX
+                        key.width = keyW
                         key.y = rowY
-                        key.height = keyHeight
-                        key.gap = if (curSlotX == 0f) keyInsetH else visibleGap
-                        curSlotX += keySlotW
+                        key.height = rowHeight
+                        key.gap = if (idx == 0) sideMargin else visibleGap
+                        leftCurX += keyW + visibleGap
                     }
 
-                    val rightSlotsTotal = keysAfterSpace.sumOf { key ->
-                        val slotW = when (key.code) {
-                            KEYCODE_ENTER -> 1.5f * slotWidth
-                            else -> 1f * slotWidth
+                    var rightBoundary = displayWidth - sideMargin
+                    for (idx in keysAfterSpace.indices.reversed()) {
+                        val key = keysAfterSpace[idx]
+                        val keyW = if (idx == keysAfterSpace.lastIndex && key.code == KEYCODE_ENTER) {
+                            standardBackspaceWidth
+                        } else {
+                            normalKeyWidth
                         }
-                        slotW.toDouble()
-                    }.toFloat()
-
-                    val spaceSlotLeft = curSlotX.roundToInt()
-                    val spaceSlotRight = (mDisplayWidth - rightSlotsTotal).roundToInt()
+                        val keyLeft = rightBoundary - keyW
+                        key.x = keyLeft
+                        key.width = keyW
+                        key.y = rowY
+                        key.height = rowHeight
+                        key.gap = visibleGap
+                        rightBoundary = keyLeft - visibleGap
+                    }
 
                     val spaceKey = keys[spaceIndex]
-                    spaceKey.x = spaceSlotLeft + keyInsetH
-                    spaceKey.width = (spaceSlotRight - spaceSlotLeft) - (2 * keyInsetH)
+                    val spaceLeft = leftCurX
+                    val spaceRight = if (keysAfterSpace.isEmpty()) displayWidth - sideMargin else rightBoundary
+                    spaceKey.x = spaceLeft
+                    spaceKey.width = (spaceRight - spaceLeft).coerceAtLeast(1)
                     spaceKey.y = rowY
-                    spaceKey.height = keyHeight
-                    spaceKey.gap = visibleGap
-
-                    var rightCurSlotX = spaceSlotRight.toFloat()
-                    for ((idx, key) in keysAfterSpace.withIndex()) {
-                        val keySlotW = when (key.code) {
-                            KEYCODE_ENTER -> 1.5f * slotWidth
-                            else -> 1f * slotWidth
-                        }
-                        val slotLeft = rightCurSlotX.roundToInt()
-                        val slotRight = if (idx == keysAfterSpace.size - 1) mDisplayWidth else (rightCurSlotX + keySlotW).roundToInt()
-                        key.x = slotLeft + keyInsetH
-                        key.width = (slotRight - slotLeft) - (2 * keyInsetH)
-                        key.y = rowY
-                        key.height = keyHeight
-                        key.gap = visibleGap
-                        rightCurSlotX += keySlotW
-                    }
+                    spaceKey.height = rowHeight
+                    spaceKey.gap = if (keysBeforeSpace.isEmpty()) sideMargin else visibleGap
                 }
 
-                // Row 3: Shift (1.34S / 1.5S slot, 55dp visible) + 7 keys (1S each) + Backspace (1.34S / 1.5S slot, 55dp visible)
+                // Row 3: Shift + middle keys + Backspace
                 hasShiftOrDelete && keys.size > 2 -> {
-                    val shiftSlotW = 1.5f * slotWidth
+                    val middleCount = keys.size - 2
+                    val remainingForEdges = usableWidth - middleCount * normalKeyWidthF - (middleCount + 1) * visibleGap
+                    val (leftEdgeW, middleKeyW) = if (middleCount == 7) {
+                        standardShiftWidth to normalKeyWidthF
+                    } else if (remainingForEdges / 2f >= 1.15f * normalKeyWidthF) {
+                        (remainingForEdges / 2f).toInt() to normalKeyWidthF
+                    } else {
+                        val edgeW = (1.35f * normalKeyWidthF).roundToInt().coerceAtLeast(1)
+                        val midW = ((usableWidth - 2f * edgeW - (middleCount + 1) * visibleGap) / middleCount.toFloat())
+                            .coerceAtLeast(1f)
+                        edgeW to midW
+                    }
+
                     val firstKey = keys.first()
-                    firstKey.x = keyInsetH
-                    firstKey.width = (shiftSlotW - 2 * keyInsetH).roundToInt()
-                    firstKey.height = keyHeight
-                    firstKey.gap = keyInsetH
+                    firstKey.x = sideMargin
+                    firstKey.width = leftEdgeW
+                    firstKey.height = rowHeight
+                    firstKey.gap = sideMargin
                     firstKey.y = rowY
 
-                    var curSlotX = shiftSlotW
+                    var curX = (sideMargin + leftEdgeW + visibleGap).toFloat()
                     for (i in 1 until keys.size - 1) {
                         val key = keys[i]
-                        val slotLeft = curSlotX.roundToInt()
-                        val slotRight = (curSlotX + slotWidth).roundToInt()
-                        key.x = slotLeft + keyInsetH
-                        key.width = (slotRight - slotLeft) - (2 * keyInsetH)
-                        key.height = keyHeight
+                        val left = curX.roundToInt()
+                        val right = (curX + middleKeyW).roundToInt()
+                        key.x = left
+                        key.width = (right - left).coerceAtLeast(1)
+                        key.height = rowHeight
                         key.gap = visibleGap
                         key.y = rowY
-                        curSlotX += slotWidth
+                        curX += middleKeyW + visibleGap
                     }
 
                     val lastKey = keys.last()
-                    val lastSlotLeft = curSlotX.roundToInt()
-                    lastKey.x = lastSlotLeft + keyInsetH
-                    lastKey.width = (mDisplayWidth - keyInsetH) - lastKey.x
-                    lastKey.height = keyHeight
+                    val lastLeft = curX.roundToInt()
+                    lastKey.x = lastLeft
+                    lastKey.width = ((displayWidth - sideMargin) - lastLeft).coerceAtLeast(1)
+                    lastKey.height = rowHeight
                     lastKey.gap = visibleGap
                     lastKey.y = rowY
                 }
 
-                // Row 2: 9 keys (1S each, centered, side margin 0.5S)
+                // Row 2: 9 keys, inset symmetrically to stagger cleanly beneath Row 1 gaps
                 keys.size == 9 -> {
-                    val sideSlotMargin = 0.5f * slotWidth
-                    var curSlotX = sideSlotMargin
+                    val row2SideMargin = sideMargin + (0.51f * (normalKeyWidthF + visibleGap)).roundToInt()
+                    val row2Usable = (displayWidth - 2 * row2SideMargin).coerceAtLeast(9)
+                    val row2KeyWidthF = (row2Usable - 8f * visibleGap) / 9f
+                    var curX = row2SideMargin.toFloat()
                     for ((keyIndex, key) in keys.withIndex()) {
-                        val slotLeft = curSlotX.roundToInt()
-                        val slotRight = (curSlotX + slotWidth).roundToInt()
-                        key.x = slotLeft + keyInsetH
-                        key.width = (slotRight - slotLeft) - (2 * keyInsetH)
-                        key.height = keyHeight
-                        key.gap = if (keyIndex == 0) key.x else visibleGap
+                        val left = curX.roundToInt()
+                        val right = if (keyIndex == keys.lastIndex) {
+                            displayWidth - row2SideMargin
+                        } else {
+                            (curX + row2KeyWidthF).roundToInt()
+                        }
+                        key.x = left
+                        key.width = (right - left).coerceAtLeast(1)
+                        key.height = rowHeight
+                        key.gap = if (keyIndex == 0) row2SideMargin else visibleGap
                         key.y = rowY
-                        curSlotX += slotWidth
+                        curX += row2KeyWidthF + visibleGap
                     }
                 }
 
-                // Row 1: 10 keys (1S each, no side margin)
+                // Row 1 (and 10-key symbol/number rows): 10 equal keys
                 keys.size == 10 -> {
+                    var curX = sideMargin.toFloat()
                     for (keyIndex in keys.indices) {
                         val key = keys[keyIndex]
-                        val slotLeft = (keyIndex * slotWidth).roundToInt()
-                        val slotRight = if (keyIndex == keys.size - 1) mDisplayWidth else ((keyIndex + 1) * slotWidth).roundToInt()
-                        key.x = slotLeft + keyInsetH
-                        key.width = (slotRight - slotLeft) - (2 * keyInsetH)
-                        key.height = keyHeight
-                        key.gap = if (keyIndex == 0) keyInsetH else visibleGap
+                        val left = curX.roundToInt()
+                        val right = if (keyIndex == keys.lastIndex) {
+                            displayWidth - sideMargin
+                        } else {
+                            (curX + normalKeyWidthF).roundToInt()
+                        }
+                        key.x = left
+                        key.width = (right - left).coerceAtLeast(1)
+                        key.height = rowHeight
+                        key.gap = if (keyIndex == 0) sideMargin else visibleGap
                         key.y = rowY
+                        curX += normalKeyWidthF + visibleGap
                     }
                 }
 
                 // General fallback for any other row configuration
                 else -> {
-                    val fallbackSlotW = mDisplayWidth.toFloat() / keys.size.toFloat()
+                    val fallbackKeyWF = (usableWidth - (keys.size - 1) * visibleGap) / keys.size.toFloat()
+                    var curX = sideMargin.toFloat()
                     for (keyIndex in keys.indices) {
                         val key = keys[keyIndex]
-                        val slotLeft = (keyIndex * fallbackSlotW).roundToInt()
-                        val slotRight = if (keyIndex == keys.size - 1) mDisplayWidth else ((keyIndex + 1) * fallbackSlotW).roundToInt()
-                        key.x = slotLeft + keyInsetH
-                        key.width = (slotRight - slotLeft) - (2 * keyInsetH)
-                        key.height = keyHeight
-                        key.gap = if (keyIndex == 0) keyInsetH else visibleGap
+                        val left = curX.roundToInt()
+                        val right = if (keyIndex == keys.lastIndex) {
+                            displayWidth - sideMargin
+                        } else {
+                            (curX + fallbackKeyWF).roundToInt()
+                        }
+                        key.x = left
+                        key.width = (right - left).coerceAtLeast(1)
+                        key.height = rowHeight
+                        key.gap = if (keyIndex == 0) sideMargin else visibleGap
                         key.y = rowY
+                        curX += fallbackKeyWF + visibleGap
                     }
                 }
             }
         }
 
-        mDefaultWidth = visibleKeyWidth
-        mDefaultHeight = keyHeight
+        mDefaultWidth = normalKeyWidth
+        mDefaultHeight = params.keyHeight
         mDefaultHorizontalGap = visibleGap
-        mMinWidth = mDisplayWidth
-        mHeight = topPadding + (activeRows.size - 1) * rowPitch + keyHeight + gapBelowRow4
+        mMinWidth = displayWidth
+        mHeight = maxBottomY + params.gapBelowRow4
     }
 
     private fun parseKeyboardAttributes(res: Resources, parser: XmlResourceParser) {

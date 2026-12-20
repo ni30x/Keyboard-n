@@ -1,12 +1,41 @@
 package org.fossify.keyboard.activities
 
+import android.animation.ValueAnimator
+import android.app.ActivityOptions
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.view.isVisible
+import androidx.interpolator.view.animation.FastOutSlowInInterpolator
+import androidx.transition.AutoTransition
+import androidx.transition.TransitionManager
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.chip.Chip
 import org.fossify.commons.dialogs.ConfirmationDialog
 import org.fossify.commons.dialogs.RadioGroupDialog
+import org.fossify.commons.extensions.adjustAlpha
+import org.fossify.commons.extensions.beGone
 import org.fossify.commons.extensions.beGoneIf
+import org.fossify.commons.extensions.beVisible
 import org.fossify.commons.extensions.beVisibleIf
+import org.fossify.commons.extensions.darkenColor
+import org.fossify.commons.extensions.getProperBackgroundColor
 import org.fossify.commons.extensions.getProperPrimaryColor
+import org.fossify.commons.extensions.getProperTextColor
+import org.fossify.commons.extensions.lightenColor
 import org.fossify.commons.extensions.toast
 import org.fossify.commons.extensions.updateTextColors
 import org.fossify.commons.extensions.viewBinding
@@ -15,19 +44,17 @@ import org.fossify.commons.helpers.isTiramisuPlus
 import org.fossify.commons.models.RadioItem
 import org.fossify.keyboard.R
 import org.fossify.keyboard.databinding.ActivitySettingsBinding
-import org.fossify.keyboard.dialogs.ManageKeyboardLanguagesDialog
 import org.fossify.keyboard.dialogs.ManageExcludedAppsDialog
+import org.fossify.keyboard.dialogs.ManageKeyboardLanguagesDialog
 import org.fossify.keyboard.dialogs.SliderPreferenceDialog
 import org.fossify.keyboard.extensions.config
-import org.fossify.keyboard.helpers.FeedbackManager
-import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
-import org.fossify.keyboard.helpers.MyKeyboard
-import org.fossify.keyboard.helpers.TouchPersonalizationManager
 import org.fossify.keyboard.extensions.getCurrentVoiceInputMethod
 import org.fossify.keyboard.extensions.getKeyboardLanguageText
 import org.fossify.keyboard.extensions.getKeyboardLanguagesRadioItems
 import org.fossify.keyboard.extensions.getVoiceInputMethods
 import org.fossify.keyboard.extensions.getVoiceInputRadioItems
+import org.fossify.keyboard.helpers.FeedbackManager
+import org.fossify.keyboard.helpers.HistorySecurityManager
 import org.fossify.keyboard.helpers.KEYBOARD_HEIGHT_100_PERCENT
 import org.fossify.keyboard.helpers.KEYBOARD_HEIGHT_120_PERCENT
 import org.fossify.keyboard.helpers.KEYBOARD_HEIGHT_140_PERCENT
@@ -35,14 +62,26 @@ import org.fossify.keyboard.helpers.KEYBOARD_HEIGHT_160_PERCENT
 import org.fossify.keyboard.helpers.KEYBOARD_HEIGHT_70_PERCENT
 import org.fossify.keyboard.helpers.KEYBOARD_HEIGHT_80_PERCENT
 import org.fossify.keyboard.helpers.KEYBOARD_HEIGHT_90_PERCENT
+import org.fossify.keyboard.helpers.Material3Palette
+import org.fossify.keyboard.helpers.MyKeyboard
+import org.fossify.keyboard.helpers.PasswordCaptureService
 import org.fossify.keyboard.helpers.SOUND_ALWAYS
 import org.fossify.keyboard.helpers.SOUND_NONE
 import org.fossify.keyboard.helpers.SOUND_SYSTEM
+import org.fossify.keyboard.helpers.TouchPersonalizationManager
 import java.util.Locale
 import kotlin.system.exitProcess
 
 class SettingsActivity : SimpleActivity() {
     private val binding by viewBinding(ActivitySettingsBinding::inflate)
+
+    private enum class SettingsCategory {
+        ALL, APPEARANCE, TYPING, FEEDBACK, DATA
+    }
+
+    private var selectedCategory: SettingsCategory = SettingsCategory.ALL
+    private var currentSearchQuery: String = ""
+    private var hasPlayedEntranceAnimation: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,6 +90,8 @@ class SettingsActivity : SimpleActivity() {
         binding.apply {
             setupEdgeToEdge(padBottomSystem = listOf(settingsNestedScrollview))
             setupMaterialScrollListener(binding.settingsNestedScrollview, binding.settingsAppbar)
+            applyResponsiveContainerWidth()
+            setupSearchAndCategoryFilter()
         }
     }
 
@@ -83,19 +124,207 @@ class SettingsActivity : SimpleActivity() {
         setupShowNumbersRow()
         setupKeyboardHeightPreset()
         setupOneHandedMode()
-        setupShowKeyBordersToggle()
         setupVoiceInputMethod()
-        setupRecordInputHistory()
-        setupExcludedApps()
         setupInputHistory()
-        setupHistoryRetention()
-        setupHistoryLock()
-        setupDebugLogs()
         setupPersonalDictionary()
 
+        syncConditionalDividers()
+        applySettingsCardStyling()
+        applyCategoryAndSearchFilter(animate = false)
+
+        if (!hasPlayedEntranceAnimation) {
+            hasPlayedEntranceAnimation = true
+            playStaggeredSectionEntrance()
+        }
+    }
+
+    private fun applyResponsiveContainerWidth() {
+        val screenWidthDp = resources.configuration.screenWidthDp
+        val maxContentWidthPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            680f,
+            resources.displayMetrics
+        ).toInt()
+        if (screenWidthDp >= 720) {
+            val lp = binding.settingsHolder.layoutParams as? FrameLayout.LayoutParams ?: return
+            lp.width = maxContentWidthPx
+            lp.gravity = Gravity.CENTER_HORIZONTAL
+            binding.settingsHolder.layoutParams = lp
+        }
+    }
+
+    private fun setupSearchAndCategoryFilter() {
+        binding.apply {
+            settingsSearchInput.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val query = s?.toString()?.trim().orEmpty()
+                    settingsSearchClear.beVisibleIf(query.isNotEmpty())
+                    if (query != currentSearchQuery) {
+                        currentSearchQuery = query
+                        applyCategoryAndSearchFilter(animate = true)
+                    }
+                }
+            })
+
+            settingsSearchClear.setOnClickListener {
+                settingsSearchInput.setText("")
+            }
+
+            settingsCategoryChips.setOnCheckedStateChangeListener { _, checkedIds ->
+                val checkedId = checkedIds.firstOrNull() ?: R.id.chip_category_all
+                selectedCategory = when (checkedId) {
+                    R.id.chip_category_appearance -> SettingsCategory.APPEARANCE
+                    R.id.chip_category_typing -> SettingsCategory.TYPING
+                    R.id.chip_category_feedback -> SettingsCategory.FEEDBACK
+                    R.id.chip_category_data -> SettingsCategory.DATA
+                    else -> SettingsCategory.ALL
+                }
+                applyCategoryAndSearchFilter(animate = true)
+            }
+        }
+    }
+
+    private fun animateSettingsTransition(durationMs: Long = 220L) {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
+        val transition = AutoTransition().apply {
+            duration = durationMs
+            interpolator = FastOutSlowInInterpolator()
+        }
+        TransitionManager.beginDelayedTransition(binding.settingsHolder, transition)
+    }
+
+    private fun playStaggeredSectionEntrance() {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
+        val sections = listOf<View>(
+            binding.settingsSearchCard,
+            binding.settingsCategoryScroll,
+            binding.settingsColorCustomizationSectionLabel,
+            binding.settingsCardColors,
+            binding.settingsGeneralSettingsLabel,
+            binding.settingsCardGeneral,
+            binding.settingsLayoutAppearanceLabel,
+            binding.settingsCardLayout,
+            binding.settingsKeypressLabel,
+            binding.settingsCardKeypress,
+            binding.settingsTypingInputLabel,
+            binding.settingsCardTyping,
+            binding.settingsClipboardSettingsLabel,
+            binding.settingsCardClipboard,
+            binding.settingsInputHistoryLabel,
+            binding.settingsCardInputHistory,
+            binding.settingsPersonalDictionarySectionLabel,
+            binding.settingsCardPersonalDictionary
+        ).filter { it.isVisible }
+
+        val slideOffsetPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            14f,
+            resources.displayMetrics
+        )
+        val decelerate = DecelerateInterpolator(1.6f)
+        sections.forEachIndexed { index, view ->
+            view.alpha = 0f
+            view.translationY = slideOffsetPx
+            view.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setStartDelay((index * 20L).coerceAtMost(240L))
+                .setDuration(240L)
+                .setInterpolator(decelerate)
+                .start()
+        }
+    }
+
+    private fun startActivityWithSlide(intent: Intent) {
+        val options = ActivityOptions.makeCustomAnimation(
+            this,
+            R.anim.slide_in_right,
+            R.anim.slide_out_left
+        ).toBundle()
+        startActivity(intent, options)
+    }
+
+    private fun applySettingsCardStyling() {
         binding.apply {
             updateTextColors(settingsNestedScrollview)
 
+            val palette = Material3Palette.resolve(this@SettingsActivity)
+            val bgColor = getProperBackgroundColor()
+            val primaryColor = getProperPrimaryColor()
+            val textColor = getProperTextColor()
+            val cardBgColor = if (palette.isDark) {
+                if (bgColor == Color.BLACK) Color.parseColor("#16161B") else bgColor.lightenColor(4)
+            } else {
+                Color.WHITE
+            }
+            val cardStrokeColor = if (palette.isDark) {
+                textColor.adjustAlpha(0.12f)
+            } else {
+                textColor.adjustAlpha(0.08f)
+            }
+            val badgeBgColor = primaryColor.adjustAlpha(0.12f)
+            val badgeRadiusPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                12f,
+                resources.displayMetrics
+            )
+            val iconCornerRadius = badgeRadiusPx
+
+            // Style search bar
+            settingsSearchCard.setCardBackgroundColor(cardBgColor)
+            settingsSearchCard.strokeColor = cardStrokeColor
+            settingsSearchIcon.setColorFilter(textColor.adjustAlpha(0.65f))
+            settingsSearchClear.setColorFilter(textColor.adjustAlpha(0.65f))
+            settingsSearchInput.setTextColor(textColor)
+            settingsSearchInput.setHintTextColor(textColor.adjustAlpha(0.5f))
+
+            // Style category filter chips
+            val chipStates = arrayOf(
+                intArrayOf(android.R.attr.state_checked),
+                intArrayOf()
+            )
+            val chipBgColors = ColorStateList(
+                chipStates,
+                intArrayOf(primaryColor.adjustAlpha(0.16f), cardBgColor)
+            )
+            val chipTextColors = ColorStateList(
+                chipStates,
+                intArrayOf(primaryColor, textColor.adjustAlpha(0.85f))
+            )
+            val chipStrokeColors = ColorStateList(
+                chipStates,
+                intArrayOf(primaryColor.adjustAlpha(0.45f), cardStrokeColor)
+            )
+            for (i in 0 until settingsCategoryChips.childCount) {
+                val chip = settingsCategoryChips.getChildAt(i) as? Chip ?: continue
+                chip.chipBackgroundColor = chipBgColors
+                chip.setTextColor(chipTextColors)
+                chip.chipStrokeColor = chipStrokeColors
+                chip.chipStrokeWidth = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP,
+                    1f,
+                    resources.displayMetrics
+                )
+            }
+
+            // Style grouped MaterialCardViews
+            listOf(
+                settingsCardColors,
+                settingsCardGeneral,
+                settingsCardLayout,
+                settingsCardKeypress,
+                settingsCardTyping,
+                settingsCardClipboard,
+                settingsCardInputHistory,
+                settingsCardPersonalDictionary
+            ).forEach { card ->
+                card.setCardBackgroundColor(cardBgColor)
+                card.strokeColor = cardStrokeColor
+            }
+
+            // Style section headers
             arrayOf(
                 settingsColorCustomizationSectionLabel,
                 settingsGeneralSettingsLabel,
@@ -105,10 +334,257 @@ class SettingsActivity : SimpleActivity() {
                 settingsClipboardSettingsLabel,
                 settingsInputHistoryLabel,
                 settingsPersonalDictionarySectionLabel
-            ).forEach {
-                it.setTextColor(getProperPrimaryColor())
+            ).forEach { header ->
+                header.setTextColor(primaryColor)
+            }
+
+            // Style leading icon badges
+            val regularIcons = listOf(
+                iconAutoSyncMaterialYou,
+                iconColorCustomization,
+                iconUseEnglish,
+                iconAppLanguage,
+                iconKeyboardLanguage,
+                iconManageLanguages,
+                iconShowKeyBorders,
+                iconShowNumbersRow,
+                iconShowEmojiKey,
+                iconShowLanguageSwitch,
+                iconKeyboardHeightMult,
+                iconKeyboardHeightPreset,
+                iconOneHandedMode,
+                iconShowPopup,
+                iconVibrateOnKeypress,
+                iconHapticStrength,
+                iconSoundOnKeypress,
+                iconSoundVolume,
+                iconLongPressDelay,
+                iconPersonaliseTouch,
+                iconResetTouchData,
+                iconShowTouchDebug,
+                iconStartSentences,
+                iconVoiceInput,
+                iconManageClipboard,
+                iconShowClipboardContent,
+                iconInputHistory,
+                iconHistorySecurity,
+                iconPersonalDictionary
+            )
+            regularIcons.forEach { icon ->
+                icon.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = iconCornerRadius
+                    setColor(badgeBgColor)
+                }
+                icon.setColorFilter(primaryColor)
+            }
+
+            // Style chevrons
+            listOf(
+                chevronColorCustomization,
+                chevronAppLanguage,
+                chevronKeyboardLanguage,
+                chevronManageLanguages,
+                chevronKeyboardHeightMult,
+                chevronKeyboardHeightPreset,
+                chevronOneHandedMode,
+                chevronHapticStrength,
+                chevronSoundOnKeypress,
+                chevronSoundVolume,
+                chevronLongPressDelay,
+                chevronResetTouchData,
+                chevronVoiceInput,
+                chevronManageClipboard,
+                chevronInputHistory,
+                chevronHistorySecurity,
+                chevronPersonalDictionary
+            ).forEach { chevron ->
+                chevron.setColorFilter(textColor.adjustAlpha(0.55f))
             }
         }
+    }
+
+    private fun syncConditionalDividers() {
+        binding.apply {
+            listOf(
+                settingsCardColors,
+                settingsCardGeneral,
+                settingsCardLayout,
+                settingsCardKeypress,
+                settingsCardTyping,
+                settingsCardClipboard,
+                settingsCardInputHistory
+            ).forEach { card ->
+                val container = card.getChildAt(0) as? ViewGroup ?: return@forEach
+                syncContainerDividers(container)
+            }
+        }
+    }
+
+    private fun syncContainerDividers(container: ViewGroup) {
+        val children = (0 until container.childCount).map { container.getChildAt(it) }
+        val isDivider: (View) -> Boolean = { v -> v !is ViewGroup && v !is TextView }
+
+        for (i in children.indices) {
+            val child = children[i]
+            if (isDivider(child)) {
+                val hasVisibleBefore = (0 until i).any { idx ->
+                    val prev = children[idx]
+                    !isDivider(prev) && prev.isVisible
+                }
+                val hasVisibleAfter = (i + 1 until children.size).any { idx ->
+                    val next = children[idx]
+                    !isDivider(next) && next.isVisible
+                }
+                child.beVisibleIf(hasVisibleBefore && hasVisibleAfter)
+            }
+        }
+    }
+
+    private fun applyCategoryAndSearchFilter(animate: Boolean) {
+        if (animate) {
+            animateSettingsTransition(200L)
+        }
+        val query = currentSearchQuery.lowercase(Locale.getDefault())
+
+        data class SectionSpec(
+            val category: SettingsCategory,
+            val header: View,
+            val card: MaterialCardView,
+            val rows: List<Pair<View, () -> Boolean>>
+        )
+
+        val sections = listOf(
+            SectionSpec(
+                category = SettingsCategory.APPEARANCE,
+                header = binding.settingsColorCustomizationSectionLabel,
+                card = binding.settingsCardColors,
+                rows = listOf(
+                    binding.settingsAutoSyncMaterialYouHolder to { true },
+                    binding.settingsColorCustomizationHolder to { !config.autoSyncMaterialYou }
+                )
+            ),
+            SectionSpec(
+                category = SettingsCategory.APPEARANCE,
+                header = binding.settingsGeneralSettingsLabel,
+                card = binding.settingsCardGeneral,
+                rows = listOf(
+                    binding.settingsUseEnglishHolder to { (config.wasUseEnglishToggled || Locale.getDefault().language != "en") && !isTiramisuPlus() },
+                    binding.settingsLanguageHolder to { isTiramisuPlus() },
+                    binding.settingsKeyboardLanguageHolder to { true },
+                    binding.settingsManageKeyboardLanguagesHolder to { true }
+                )
+            ),
+            SectionSpec(
+                category = SettingsCategory.APPEARANCE,
+                header = binding.settingsLayoutAppearanceLabel,
+                card = binding.settingsCardLayout,
+                rows = listOf(
+                    binding.settingsShowKeyBordersHolder to { true },
+                    binding.settingsShowNumbersRowHolder to { true },
+                    binding.settingsShowEmojiKeyHolder to { true },
+                    binding.settingsShowLanguageSwitchKeyHolder to { true },
+                    binding.settingsKeyboardHeightMultiplierHolder to { true },
+                    binding.settingsKeyboardHeightPresetHolder to { true },
+                    binding.settingsOneHandedModeHolder to { true }
+                )
+            ),
+            SectionSpec(
+                category = SettingsCategory.FEEDBACK,
+                header = binding.settingsKeypressLabel,
+                card = binding.settingsCardKeypress,
+                rows = listOf(
+                    binding.settingsShowPopupOnKeypressHolder to { true },
+                    binding.settingsVibrateOnKeypressHolder to { true },
+                    binding.settingsHapticStrengthHolder to { config.vibrateOnKeypress },
+                    binding.settingsSoundOnKeypressHolder to { true },
+                    binding.settingsSoundVolumeHolder to { config.soundOnKeypress != SOUND_NONE },
+                    binding.settingsLongPressDelayHolder to { true },
+                    binding.settingsPersonaliseTouchHolder to { true },
+                    binding.settingsResetTouchDataHolder to { config.personaliseTouch },
+                    binding.settingsShowTouchDebugOverlayHolder to { true }
+                )
+            ),
+            SectionSpec(
+                category = SettingsCategory.TYPING,
+                header = binding.settingsTypingInputLabel,
+                card = binding.settingsCardTyping,
+                rows = listOf(
+                    binding.settingsStartSentencesCapitalizedHolder to { true },
+                    binding.settingsVoiceInputMethodHolder to { true }
+                )
+            ),
+            SectionSpec(
+                category = SettingsCategory.DATA,
+                header = binding.settingsClipboardSettingsLabel,
+                card = binding.settingsCardClipboard,
+                rows = listOf(
+                    binding.settingsManageClipboardItemsHolder to { true },
+                    binding.settingsShowClipboardContentHolder to { true }
+                )
+            ),
+            SectionSpec(
+                category = SettingsCategory.DATA,
+                header = binding.settingsInputHistoryLabel,
+                card = binding.settingsCardInputHistory,
+                rows = listOf(
+                    binding.settingsInputHistoryHolder to { true },
+                    binding.settingsHistorySecurityHolder to { true }
+                )
+            ),
+            SectionSpec(
+                category = SettingsCategory.DATA,
+                header = binding.settingsPersonalDictionarySectionLabel,
+                card = binding.settingsCardPersonalDictionary,
+                rows = listOf(
+                    binding.settingsPersonalDictionaryHolder to { true }
+                )
+            )
+        )
+
+        var anyVisible = false
+
+        for (spec in sections) {
+            val categoryMatch = selectedCategory == SettingsCategory.ALL || selectedCategory == spec.category
+            var sectionRowVisibleCount = 0
+            for ((row, condition) in spec.rows) {
+                val baseVisible = condition()
+                val textMatch = if (query.isEmpty()) {
+                    true
+                } else {
+                    collectSearchableText(row).contains(query) ||
+                        (spec.header as? TextView)?.text?.toString()?.lowercase(Locale.getDefault())?.contains(query) == true
+                }
+                val visible = categoryMatch && baseVisible && textMatch
+                row.beVisibleIf(visible)
+                if (visible) sectionRowVisibleCount++
+            }
+            val showSection = sectionRowVisibleCount > 0
+            spec.header.beVisibleIf(showSection)
+            spec.card.beVisibleIf(showSection)
+            if (showSection) anyVisible = true
+        }
+
+        syncConditionalDividers()
+        binding.settingsSearchEmptyState.beVisibleIf(!anyVisible)
+    }
+
+    private fun collectSearchableText(view: View): String {
+        if (view is TextView) {
+            return view.text?.toString()?.lowercase(Locale.getDefault()).orEmpty()
+        }
+        if (view is ViewGroup) {
+            val sb = StringBuilder()
+            for (i in 0 until view.childCount) {
+                val text = collectSearchableText(view.getChildAt(i))
+                if (text.isNotEmpty()) {
+                    if (sb.isNotEmpty()) sb.append(' ')
+                    sb.append(text)
+                }
+            }
+            return sb.toString()
+        }
+        return ""
     }
 
     private fun setupAutoSyncMaterialYou() {
@@ -116,9 +592,12 @@ class SettingsActivity : SimpleActivity() {
             settingsAutoSyncMaterialYou.isChecked = config.autoSyncMaterialYou
             settingsColorCustomizationHolder.beGoneIf(config.autoSyncMaterialYou)
             settingsAutoSyncMaterialYouHolder.setOnClickListener {
+                animateSettingsTransition()
                 settingsAutoSyncMaterialYou.toggle()
                 config.autoSyncMaterialYou = settingsAutoSyncMaterialYou.isChecked
                 settingsColorCustomizationHolder.beGoneIf(config.autoSyncMaterialYou)
+                syncConditionalDividers()
+                applySettingsCardStyling()
             }
         }
     }
@@ -155,88 +634,29 @@ class SettingsActivity : SimpleActivity() {
 
     private fun setupManageClipboardItems() {
         binding.settingsManageClipboardItemsHolder.setOnClickListener {
-            Intent(this, ManageClipboardItemsActivity::class.java).apply {
-                startActivity(this)
-            }
-        }
-    }
-
-    private fun setupRecordInputHistory() {
-        binding.apply {
-            settingsRecordInputHistory.isChecked = config.recordInputHistory
-            settingsRecordInputHistoryHolder.setOnClickListener {
-                settingsRecordInputHistory.toggle()
-                config.recordInputHistory = settingsRecordInputHistory.isChecked
-                if (!config.recordInputHistory) {
-                    InputHistoryRecordingEngine.stopRecording()
-                }
-            }
-        }
-    }
-
-    private fun setupExcludedApps() {
-        binding.apply {
-            updateExcludedAppsSummary()
-            settingsExcludedAppsHolder.setOnClickListener {
-                ManageExcludedAppsDialog(this@SettingsActivity) {
-                    updateExcludedAppsSummary()
-                }.show()
-            }
-        }
-    }
-
-    private fun updateExcludedAppsSummary() {
-        val count = config.blockedHistoryPackages.size
-        binding.settingsExcludedAppsSummary.text = when (count) {
-            0 -> getString(R.string.no_excluded_apps)
-            1 -> "1 app excluded"
-            else -> "$count apps excluded"
+            startActivityWithSlide(Intent(this, ManageClipboardItemsActivity::class.java))
         }
     }
 
     private fun setupInputHistory() {
         binding.settingsInputHistoryHolder.setOnClickListener {
-            Intent(this, InputHistoryActivity::class.java).apply {
-                startActivity(this)
+            startActivityWithSlide(Intent(this, InputHistoryActivity::class.java))
+        }
+
+        val statusParts = buildList {
+            add(if (config.recordInputHistory) "Recording on" else "Recording paused")
+            add(if (config.historyLockEnabled) "Locked" else if (HistorySecurityManager.isPasswordSet(this@SettingsActivity)) "Vault ready" else "Vault unlocked")
+            if (PasswordCaptureService.canCapturePasswords(this@SettingsActivity)) {
+                add("Password capture on")
             }
         }
-    }
+        binding.settingsHistorySecurityDesc.text = statusParts.joinToString(" • ")
 
-    private fun setupHistoryRetention() {
-        val retentionOptions = listOf(
-            0 to getString(R.string.history_retention_forever),
-            7 to getString(R.string.history_retention_7_days),
-            30 to getString(R.string.history_retention_30_days),
-            90 to getString(R.string.history_retention_90_days)
-        )
-        binding.apply {
-            val currentDays = config.historyRetentionDays
-            settingsHistoryRetentionValue.text = retentionOptions.firstOrNull { it.first == currentDays }?.second
-                ?: getString(R.string.history_retention_forever)
-
-            settingsHistoryRetentionHolder.setOnClickListener {
-                val items = retentionOptions.map { (days, label) -> RadioItem(days, label) }.toCollection(ArrayList())
-                RadioGroupDialog(
-                    activity = this@SettingsActivity,
-                    items = items,
-                    checkedItemId = config.historyRetentionDays
-                ) {
-                    val selectedDays = it as Int
-                    config.historyRetentionDays = selectedDays
-                    settingsHistoryRetentionValue.text = retentionOptions.firstOrNull { opt -> opt.first == selectedDays }?.second
-                        ?: getString(R.string.history_retention_forever)
-                }
+        binding.settingsHistorySecurityHolder.setOnClickListener {
+            val intent = Intent(this, InputHistoryActivity::class.java).apply {
+                putExtra(InputHistoryActivity.EXTRA_OPEN_HISTORY_SETTINGS, true)
             }
-        }
-    }
-
-    private fun setupHistoryLock() {
-        binding.apply {
-            settingsHistoryLock.isChecked = config.historyLockEnabled
-            settingsHistoryLockHolder.setOnClickListener {
-                settingsHistoryLock.toggle()
-                config.historyLockEnabled = settingsHistoryLock.isChecked
-            }
+            startActivityWithSlide(intent)
         }
     }
 
@@ -245,9 +665,11 @@ class SettingsActivity : SimpleActivity() {
             settingsVibrateOnKeypress.isChecked = config.vibrateOnKeypress
             settingsHapticStrengthHolder.beVisibleIf(config.vibrateOnKeypress)
             settingsVibrateOnKeypressHolder.setOnClickListener {
+                animateSettingsTransition()
                 settingsVibrateOnKeypress.toggle()
                 config.vibrateOnKeypress = settingsVibrateOnKeypress.isChecked
                 settingsHapticStrengthHolder.beVisibleIf(config.vibrateOnKeypress)
+                syncConditionalDividers()
             }
         }
     }
@@ -294,9 +716,11 @@ class SettingsActivity : SimpleActivity() {
                     items = items,
                     checkedItemId = config.soundOnKeypress
                 ) {
+                    animateSettingsTransition()
                     config.soundOnKeypress = it as Int
                     settingsSoundOnKeypress.text = getSoundOnKeypressText(config.soundOnKeypress)
                     settingsSoundVolumeHolder.beVisibleIf(config.soundOnKeypress != SOUND_NONE)
+                    syncConditionalDividers()
                 }
             }
         }
@@ -372,9 +796,11 @@ class SettingsActivity : SimpleActivity() {
             settingsPersonaliseTouch.isChecked = config.personaliseTouch
             settingsResetTouchDataHolder.beVisibleIf(config.personaliseTouch)
             settingsPersonaliseTouchHolder.setOnClickListener {
+                animateSettingsTransition()
                 settingsPersonaliseTouch.toggle()
                 config.personaliseTouch = settingsPersonaliseTouch.isChecked
                 settingsResetTouchDataHolder.beVisibleIf(config.personaliseTouch)
+                syncConditionalDividers()
             }
         }
     }
@@ -615,25 +1041,10 @@ class SettingsActivity : SimpleActivity() {
         }
     }
 
-    private fun setupShowKeyBordersToggle() {
-        binding.apply {
-            settingsShowKeyBorders.isChecked = config.showKeyBorders
-            settingsShowKeyBordersHolder.setOnClickListener {
-                settingsShowKeyBorders.toggle()
-                config.showKeyBorders = settingsShowKeyBorders.isChecked
-            }
-        }
-    }
-
-    private fun setupDebugLogs() {
-        binding.settingsDebugLogsHolder.setOnClickListener {
-            startActivity(Intent(this, DebugLogActivity::class.java))
-        }
-    }
-
     private fun setupPersonalDictionary() {
         binding.settingsPersonalDictionaryHolder.setOnClickListener {
-            startActivity(Intent(this, PersonalDictionaryActivity::class.java))
+            startActivityWithSlide(Intent(this, PersonalDictionaryActivity::class.java))
         }
     }
 }
+

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.view.inputmethod.InputBinding
 import android.view.inputmethod.InputMethodManager
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
@@ -14,6 +15,10 @@ import android.icu.util.ULocale
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
 import android.text.InputType.TYPE_CLASS_DATETIME
 import android.text.InputType.TYPE_CLASS_NUMBER
 import android.text.InputType.TYPE_CLASS_PHONE
@@ -27,6 +32,8 @@ import android.util.Size
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewParent
+import org.fossify.keyboard.BuildConfig
 import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.EditorInfo.IME_ACTION_NONE
@@ -59,8 +66,10 @@ import org.fossify.commons.extensions.getProperPrimaryColor
 import org.fossify.commons.extensions.getProperTextColor
 import org.fossify.commons.extensions.getSharedPrefs
 import org.fossify.commons.extensions.setSystemBarsAppearance
+import org.fossify.keyboard.helpers.AttributionResolver
 import org.fossify.keyboard.helpers.IhDebug
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
+import org.fossify.keyboard.helpers.PasswordCaptureService
 import org.fossify.keyboard.helpers.PredictiveTouchTargetEngine
 import org.fossify.keyboard.helpers.SuggestionEngine
 import org.fossify.commons.helpers.ACCENT_COLOR
@@ -175,6 +184,25 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     data class AutocorrectRecord(val typedWord: String, val correctedWord: String, val timestamp: Long)
     private var lastAutocorrect: AutocorrectRecord? = null
 
+    private var selectionStart = 0
+    private var selectionEnd = 0
+    private var lastLocalCommitCode = 0
+    private var lastLocalCommitTimeMs = 0L
+    private var activeInputPackage: String? = null
+
+    private val shadowDriftHandler = Handler(Looper.getMainLooper())
+    private val shadowDriftRunnable = Runnable { checkShadowDrift() }
+
+    private fun scheduleShadowDriftCheck(delayMs: Long = 180L) {
+        shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
+        shadowDriftHandler.postDelayed(shadowDriftRunnable, delayMs)
+    }
+
+    private fun flushShadowDriftCheck() {
+        shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
+        checkShadowDrift()
+    }
+
     private lateinit var binding: KeyboardViewKeyboardBinding
 
     override fun onInitializeInterface() {
@@ -185,10 +213,102 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
     private var cachedInputView: View? = null
 
+    internal fun isImeOwnedContainer(parent: ViewParent?): Boolean {
+        if (parent !is View) return false
+        if (parent.id == android.R.id.inputArea) return true
+        if (parent.id == R.id.keyboard_holder) return true
+
+        val decor = try {
+            window?.window?.decorView
+        } catch (e: Exception) {
+            null
+        }
+
+        if (decor != null) {
+            var curr: ViewParent? = parent
+            while (curr != null) {
+                if (curr === decor) return true
+                curr = curr.parent
+            }
+        }
+
+        val parentContext = parent.context
+        var ctx: Context? = parentContext
+        while (ctx is android.content.ContextWrapper) {
+            if (ctx === this) return true
+            ctx = ctx.baseContext
+        }
+        if (decor != null && (parentContext === decor.context || (decor.context is android.content.ContextWrapper && (decor.context as android.content.ContextWrapper).baseContext === parentContext))) {
+            return true
+        }
+        try {
+            val winContext = window?.window?.context
+            if (winContext != null && parentContext === winContext) return true
+        } catch (e: Exception) {
+            // ignore
+        }
+
+        return false
+    }
+
+    override fun setInputView(view: View) {
+        val parent = view.parent
+        val hasParent = parent != null
+        val parentClass = parent?.javaClass?.name ?: "none"
+        val isImeContainer = isImeOwnedContainer(parent)
+
+        if (BuildConfig.DEBUG) {
+            Log.d(
+                "SimpleKeyboardIME",
+                "setInputView: hasParent=$hasParent, parentClass=$parentClass, isImeContainer=$isImeContainer"
+            )
+        }
+
+        val targetView = if (parent is ViewGroup) {
+            if (isImeContainer) {
+                if (BuildConfig.DEBUG) {
+                    Log.d("SimpleKeyboardIME", "setInputView: detaching view from IME parent $parentClass")
+                }
+                parent.removeView(view)
+                view
+            } else {
+                Log.w("SimpleKeyboardIME", "setInputView: view is attached to non-IME parent $parentClass; falling back to fresh view")
+                try {
+                    createFreshInputView()
+                } catch (e: Exception) {
+                    parent.removeView(view)
+                    view
+                }
+            }
+        } else {
+            view
+        }
+
+        super.setInputView(targetView)
+    }
+
     override fun onCreateInputView(): View {
-        if (cachedInputView != null && ::binding.isInitialized) {
+        cachedInputView?.let { view ->
+            val parent = view.parent
+            if (parent != null) {
+                val isIme = isImeOwnedContainer(parent)
+                if (BuildConfig.DEBUG) {
+                    Log.d("SimpleKeyboardIME", "onCreateInputView: cachedInputView already has parent=${parent.javaClass.name}, isIme=$isIme")
+                }
+                if (parent is ViewGroup && isIme) {
+                    parent.removeView(view)
+                }
+            }
+        }
+
+        if (cachedInputView != null && cachedInputView!!.parent == null && ::binding.isInitialized) {
             return cachedInputView!!
         }
+
+        return createFreshInputView()
+    }
+
+    private fun createFreshInputView(): View {
         binding = KeyboardViewKeyboardBinding.inflate(layoutInflater)
         binding.keyboardHolder.layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -211,9 +331,16 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         return cachedInputView!!
     }
 
+    internal fun getCachedInputViewForTest(): View? = cachedInputView
+    internal fun setCachedInputViewForTest(view: View?) {
+        cachedInputView = view
+    }
+
     override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(editorInfo, restarting)
+        currentInputConnection?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_MONITOR)
         updateBackgroundColors()
+        keyboardView?.refreshFeedbackSystemState()
         keyboardView?.setupKeyboard()
         binding.keyboardHolder.post {
             ViewCompat.requestApplyInsets(binding.keyboardHolder)
@@ -239,19 +366,67 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         return before.isNullOrEmpty() && after.isNullOrEmpty()
     }
 
+    override fun onBindInput() {
+        super.onBindInput()
+        InputHistoryRecordingEngine.currentInputBinding = currentInputBinding
+    }
+
+    override fun onUnbindInput() {
+        super.onUnbindInput()
+        InputHistoryRecordingEngine.currentInputBinding = null
+    }
+
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
+        InputHistoryRecordingEngine.currentInputBinding = currentInputBinding
         val pkg = attribute?.packageName ?: ""
+        activeInputPackage = pkg.trim().ifEmpty { null }
         val inputType = attribute?.inputType ?: TYPE_CLASS_TEXT
         Log.d("IME_DEBUG", "onStartInput pkg=$pkg inputType=$inputType restarting=$restarting")
         SuggestionEngine.onStartSession(pkg, inputType)
         val ic = currentInputConnection
+        var initialCursorPos: Int? = null
         val initialText = if (ic != null) {
-            val before = ic.getTextBeforeCursor(2000, 0)?.toString() ?: ""
-            val after = ic.getTextAfterCursor(2000, 0)?.toString() ?: ""
-            before + after
+            val before = ic.getTextBeforeCursor(2000, 0)
+            val after = ic.getTextAfterCursor(2000, 0)
+            if (before == null && after == null) {
+                null
+            } else {
+                initialCursorPos = before?.length ?: 0
+                "${before ?: ""}${after ?: ""}"
+            }
         } else null
-        InputHistoryRecordingEngine.onStartInput(this, attribute, initialText)
+        selectionStart = attribute?.initialSelStart?.takeIf { it >= 0 } ?: initialCursorPos ?: 0
+        selectionEnd = attribute?.initialSelEnd?.takeIf { it >= 0 } ?: initialCursorPos ?: 0
+        lastLocalCommitCode = 0
+        lastLocalCommitTimeMs = 0L
+        val accessibilityPrimary = InputHistoryRecordingEngine.isAccessibilityPrimaryActive(this)
+        val allowPasswordCapture = PasswordCaptureService.canCapturePasswords(this)
+        val isPasswordSessionForIme = if (accessibilityPrimary && allowPasswordCapture) {
+            AttributionResolver.resolveAttribution(
+                attribute = attribute,
+                binding = currentInputBinding,
+                recentRing = InputHistoryRecordingEngine.recentPackageRing,
+                contextPackageName = packageName,
+                allowPasswordCapture = true
+            ).isPasswordField
+        } else {
+            false
+        }
+        if (accessibilityPrimary && !isPasswordSessionForIme) {
+            if (InputHistoryRecordingEngine.isCurrentSessionPassword && InputHistoryRecordingEngine.isRecordingActive) {
+                InputHistoryRecordingEngine.onFinishInput(this, userDismissed = false)
+            }
+        }
+        InputHistoryRecordingEngine.updateImeContextForAccessibility(this, attribute)
+        InputHistoryRecordingEngine.onStartInput(
+            context = this,
+            attribute = attribute,
+            initialFieldText = initialText,
+            initialCursorPos = initialCursorPos,
+            isCoordinatedAccessibility = accessibilityPrimary && !isPasswordSessionForIme
+        )
         composingWord.clear()
         lastCommittedWord = ""
         lastAutocorrect = null
@@ -271,9 +446,91 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             breakIterator = BreakIterator.getCharacterInstance(ULocale.getDefault())
         }
         updateShiftKeyState()
+        updateAttributionChipState()
+        flushShadowDriftCheck()
     }
 
-    private fun updateShiftKeyState() {
+    private fun readCurrentFieldText(ic: InputConnection?): String? {
+        if (ic == null) return null
+        val n = (InputHistoryRecordingEngine.getWorkingBufferLength() + 64).coerceAtLeast(128)
+        val before = try { ic.getTextBeforeCursor(n, 0) } catch (_: Exception) { null }
+        val after = try { ic.getTextAfterCursor(n, 0) } catch (_: Exception) { null }
+        if (before == null && after == null) return null
+        return "${before ?: ""}${after ?: ""}"
+    }
+
+    private fun ensureHistoryRecordingArmed(ic: InputConnection?) {
+        if (InputHistoryRecordingEngine.isRecordingActive) return
+        val editorInfo = currentInputEditorInfo ?: return
+        var cursorPos: Int? = null
+        val initialText = if (ic != null) {
+            val before = try { ic.getTextBeforeCursor(2000, 0) } catch (_: Exception) { null }
+            val after = try { ic.getTextAfterCursor(2000, 0) } catch (_: Exception) { null }
+            if (before == null && after == null) {
+                null
+            } else {
+                cursorPos = before?.length ?: 0
+                "${before ?: ""}${after ?: ""}"
+            }
+        } else null
+        InputHistoryRecordingEngine.ensureRecordingActiveFromIme(
+            context = this,
+            attribute = editorInfo,
+            initialFieldText = initialText,
+            initialCursorPos = cursorPos
+        )
+    }
+
+    private inline fun recordImeEditOrSuppressed(
+        ic: InputConnection?,
+        edit: InputHistoryRecordingEngine.PendingImeEdit,
+        immediateAction: () -> Unit
+    ) {
+        ensureHistoryRecordingArmed(ic)
+        if (!InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) {
+            immediateAction()
+        } else {
+            InputHistoryRecordingEngine.recordSuppressedImeEdit(
+                context = this,
+                edit = edit,
+                fallbackFieldText = readCurrentFieldText(ic)
+            )
+        }
+    }
+
+    private fun checkShadowDrift() {
+        if (!InputHistoryRecordingEngine.isRecordingActive || InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) return
+        val ic = currentInputConnection ?: return
+        val bufferLen = InputHistoryRecordingEngine.getWorkingBufferLength()
+        val n = (bufferLen + 32).coerceAtLeast(64)
+        val before = ic.getTextBeforeCursor(n, 0)
+        val after = ic.getTextAfterCursor(n, 0)
+        if (before == null && after == null) return
+        val actualText = "${before ?: ""}${after ?: ""}"
+        val expectedShadow = InputHistoryRecordingEngine.getLiveShadowText()
+        if (actualText != expectedShadow) {
+            InputHistoryRecordingEngine.onShadowDrift(actualText, expectedShadow, this)
+        }
+    }
+
+    private fun updateAttributionChipState() {
+        if (!::binding.isInitialized) return
+        val isLowConfidence = InputHistoryRecordingEngine.currentAttributionConfidence < 0.5f && InputHistoryRecordingEngine.isRecordingActive
+        if (isLowConfidence) {
+            binding.attributionChip.beVisible()
+            binding.attributionChip.setOnClickListener {
+                val intent = Intent(this, org.fossify.keyboard.activities.AppPickerActivity::class.java).apply {
+                    putExtra("EXTRA_RECORD_ID", InputHistoryRecordingEngine.currentSessionRowId)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            }
+        } else {
+            binding.attributionChip.beGone()
+        }
+    }
+
+    private fun updateShiftKeyState(typedCode: Int = 0) {
         val currentKeyboard = keyboard ?: return
         if (currentKeyboard.mShiftState == ShiftState.ON_PERMANENT) {
             return
@@ -281,7 +538,11 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
         val editorInfo = currentInputEditorInfo
         val targetShiftState = if (config.enableSentencesCapitalization && editorInfo != null && editorInfo.inputType != TYPE_NULL) {
-            if (currentInputConnection.getCursorCapsMode(editorInfo.inputType) != 0) {
+            val isAllCapsField = (editorInfo.inputType and InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS) != 0
+            if (typedCode > 0 && Character.isLetterOrDigit(typedCode) && keyboardMode == KEYBOARD_LETTERS && !isAllCapsField) {
+                // Mid-word letter/digit never triggers sentence/word caps; skip synchronous Binder IPC
+                ShiftState.OFF
+            } else if (currentInputConnection.getCursorCapsMode(editorInfo.inputType) != 0) {
                 ShiftState.ON_ONE_CHAR
             } else {
                 ShiftState.OFF
@@ -346,33 +607,65 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 if (autocorrect != null && System.currentTimeMillis() - autocorrect.timestamp <= 2500L) {
                     lastAutocorrect = null
                     val toDelete = autocorrect.correctedWord.length + 1
-                    inputConnection.deleteSurroundingText(toDelete, 0)
-                    inputConnection.commitText(autocorrect.typedWord, 1)
-                    InputHistoryRecordingEngine.onReplaceBeforeCursor(this, toDelete, autocorrect.typedWord)
+                    inputConnection.beginBatchEdit()
+                    try {
+                        inputConnection.deleteSurroundingText(toDelete, 0)
+                        inputConnection.commitText(autocorrect.typedWord, 1)
+                    } finally {
+                        inputConnection.endBatchEdit()
+                    }
+                    recordImeEditOrSuppressed(
+                        ic = inputConnection,
+                        edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(toDelete, autocorrect.typedWord, System.currentTimeMillis())
+                    ) {
+                        InputHistoryRecordingEngine.onReplaceBeforeCursor(this, toDelete, autocorrect.typedWord)
+                    }
                     SuggestionEngine.recordRejection(autocorrect.typedWord, autocorrect.correctedWord)
                     composingWord.clear()
                     composingWord.append(autocorrect.typedWord)
                     SuggestionEngine.getSuggestionsAsync(autocorrect.typedWord, lastCommittedWord.ifEmpty { null }) { suggestions ->
                         binding.root.post { showSuggestions(suggestions) }
                     }
+                    lastLocalCommitCode = MyKeyboard.KEYCODE_DELETE
+                    lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+                    scheduleShadowDriftCheck()
                     return
                 }
                 lastAutocorrect = null
 
-                val selectedText = inputConnection.getSelectedText(0)
+                val hasSelection = selectionStart != selectionEnd
+                val selectedText = if (hasSelection) inputConnection.getSelectedText(0) else null
                 if (TextUtils.isEmpty(selectedText)) {
+                    if (hasSelection) {
+                        selectionEnd = selectionStart
+                    }
                     val count = getCountToDelete(inputConnection)
                     // Allowed repair 3: Wire onWordDeleted for multi-character deletion (e.g. compound emoji/grapheme)
-                    if (count > 1) {
-                        InputHistoryRecordingEngine.onWordDeleted(this, count)
+                    val deleteEdit = if (count > 1) {
+                        InputHistoryRecordingEngine.PendingImeEdit.WordDelete(count, System.currentTimeMillis())
                     } else {
-                        InputHistoryRecordingEngine.onBackspace(this)
+                        InputHistoryRecordingEngine.PendingImeEdit.Backspace(System.currentTimeMillis())
+                    }
+                    recordImeEditOrSuppressed(ic = inputConnection, edit = deleteEdit) {
+                        if (count > 1) {
+                            InputHistoryRecordingEngine.onWordDeleted(this, count)
+                        } else {
+                            InputHistoryRecordingEngine.onBackspace(this)
+                        }
                     }
                     inputConnection.deleteSurroundingText(count, 0)
                 } else {
-                    IhDebug.logBypass("selected_text_delete", selectedText.length)
-                    InputHistoryRecordingEngine.onSelectionDeleted(this, selectedText.length)
+                    IhDebug.logBypass("selected_text_delete", selectedText!!.length)
+                    recordImeEditOrSuppressed(
+                        ic = inputConnection,
+                        edit = InputHistoryRecordingEngine.PendingImeEdit.SelectionReplace(selectedText.length, "", System.currentTimeMillis())
+                    ) {
+                        InputHistoryRecordingEngine.onSelectionDeleted(this, selectedText.length)
+                    }
                     inputConnection.commitText("", 1)
+                    val collapsed = minOf(selectionStart, selectionEnd)
+                    selectionStart = collapsed
+                    selectionEnd = collapsed
                 }
 
                 if (composingWord.isNotEmpty()) {
@@ -402,6 +695,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                         hideSuggestions()
                     }
                 }
+                lastLocalCommitCode = MyKeyboard.KEYCODE_DELETE
+                lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+                scheduleShadowDriftCheck()
             }
 
             MyKeyboard.KEYCODE_SHIFT -> {
@@ -430,6 +726,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
             MyKeyboard.KEYCODE_ENTER -> {
                 keyboardView?.hideClipboardPasteChip()
+                ensureHistoryRecordingArmed(inputConnection)
                 InputHistoryRecordingEngine.onActionOrEnter(this, inputConnection, currentInputEditorInfo)
                 if (composingWord.isNotEmpty()) {
                     SuggestionEngine.learnWord(this, composingWord.toString())
@@ -448,6 +745,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     inputConnection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
                     inputConnection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
                 }
+                lastLocalCommitCode = MyKeyboard.KEYCODE_ENTER
+                lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+                flushShadowDriftCheck()
             }
 
             MyKeyboard.KEYCODE_SYMBOLS_MODE_CHANGE -> {
@@ -549,7 +849,12 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     if (composingWord.isNotEmpty()) {
                         handleSpaceAutoCorrection(inputConnection)
                     } else {
-                        InputHistoryRecordingEngine.onKeystroke(' ')
+                        recordImeEditOrSuppressed(
+                            ic = inputConnection,
+                            edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
+                        ) {
+                            InputHistoryRecordingEngine.onKeystroke(' ')
+                        }
                         lastAutocorrect = null
                         inputConnection.commitText(codeChar.toString(), 1)
                         val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
@@ -567,7 +872,10 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                         }
                     }
                     switchToLetters = keyboardMode != KEYBOARD_SYMBOLS_ALT
+                    lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
+                    lastLocalCommitTimeMs = SystemClock.uptimeMillis()
                     updateShiftKeyState()
+                    scheduleShadowDriftCheck()
                     return
                 } else {
                     if (code == MyKeyboard.KEYCODE_SPACE) {
@@ -580,17 +888,35 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                             if (baseContext.config.doubleSpacePeriod) {
                                 val textBefore = inputConnection.getTextBeforeCursor(2, 0)?.toString()
                                 if (textBefore == "  ") {
-                                    inputConnection.deleteSurroundingText(2, 0)
-                                    inputConnection.commitText(". ", 1)
-                                    InputHistoryRecordingEngine.onReplaceBeforeCursor(this, 1, ". ")
+                                    inputConnection.beginBatchEdit()
+                                    try {
+                                        inputConnection.deleteSurroundingText(2, 0)
+                                        inputConnection.commitText(". ", 1)
+                                    } finally {
+                                        inputConnection.endBatchEdit()
+                                    }
+                                    recordImeEditOrSuppressed(
+                                        ic = inputConnection,
+                                        edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(1, ". ", System.currentTimeMillis())
+                                    ) {
+                                        InputHistoryRecordingEngine.onReplaceBeforeCursor(this, 1, ". ")
+                                    }
                                     lastCommittedWord = ""
                                     hideSuggestions()
+                                    lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
+                                    lastLocalCommitTimeMs = SystemClock.uptimeMillis()
                                     updateShiftKeyState()
+                                    scheduleShadowDriftCheck()
                                     return
                                 }
                             }
 
-                            InputHistoryRecordingEngine.onKeystroke(' ')
+                            recordImeEditOrSuppressed(
+                                ic = inputConnection,
+                                edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
+                            ) {
+                                InputHistoryRecordingEngine.onKeystroke(' ')
+                            }
                             inputConnection.commitText(codeChar.toString(), 1)
                             val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
                             val lastWord = textBefore?.split("\\s+".toRegex())?.lastOrNull() ?: ""
@@ -606,7 +932,10 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                                 }
                             }
                         }
+                        lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
+                        lastLocalCommitTimeMs = SystemClock.uptimeMillis()
                         updateShiftKeyState()
+                        scheduleShadowDriftCheck()
                         return
                     } else if (Character.isLetter(codeChar) || (composingWord.isNotEmpty() && (codeChar == '\'' || codeChar == '-'))) {
                         lastAutocorrect = null
@@ -653,7 +982,15 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                                         inputConnection.setComposingRegion(fullText.length - shouldChangeText.length, fullText.length)
                                         inputConnection.setComposingText(replacement, fullText.length)
                                         inputConnection.setComposingRegion(fullText.length, fullText.length)
-                                        InputHistoryRecordingEngine.onReplaceBeforeCursor(this, shouldChangeText.length - 1, replacement)
+                                        recordImeEditOrSuppressed(
+                                            ic = inputConnection,
+                                            edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(shouldChangeText.length - 1, replacement, System.currentTimeMillis())
+                                        ) {
+                                            InputHistoryRecordingEngine.onReplaceBeforeCursor(this, shouldChangeText.length - 1, replacement)
+                                        }
+                                        lastLocalCommitCode = codeChar.code
+                                        lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+                                        scheduleShadowDriftCheck()
                                         return
                                     }
                                 }
@@ -661,15 +998,35 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                         }
                     }
 
-                    val selected = inputConnection.getSelectedText(0)
+                    val hasSelection = selectionStart != selectionEnd
+                    val selected = if (hasSelection) inputConnection.getSelectedText(0) else null
                     if (!TextUtils.isEmpty(selected)) {
                         inputConnection.commitText(codeChar.toString(), 1)
-                        InputHistoryRecordingEngine.onSelectionReplaced(this, selected.length, codeChar.toString())
+                        recordImeEditOrSuppressed(
+                            ic = inputConnection,
+                            edit = InputHistoryRecordingEngine.PendingImeEdit.SelectionReplace(selected!!.length, codeChar.toString(), System.currentTimeMillis())
+                        ) {
+                            InputHistoryRecordingEngine.onSelectionReplaced(this, selected.length, codeChar.toString())
+                        }
+                        val collapsed = minOf(selectionStart, selectionEnd) + 1
+                        selectionStart = collapsed
+                        selectionEnd = collapsed
                     } else {
+                        if (hasSelection) {
+                            selectionEnd = selectionStart
+                        }
                         inputConnection.commitText(codeChar.toString(), 1)
-                        InputHistoryRecordingEngine.onKeystroke(codeChar)
+                        recordImeEditOrSuppressed(
+                            ic = inputConnection,
+                            edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(codeChar.toString(), System.currentTimeMillis())
+                        ) {
+                            InputHistoryRecordingEngine.onKeystroke(codeChar)
+                        }
                     }
-                    updateShiftKeyState()
+                    lastLocalCommitCode = codeChar.code
+                    lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+                    updateShiftKeyState(codeChar.code)
+                    scheduleShadowDriftCheck()
                 }
             }
         }
@@ -723,8 +1080,48 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     }
 
     override fun onText(text: String) {
-        InputHistoryRecordingEngine.onKeystroke(text)
-        currentInputConnection?.commitText(text, 1)
+        val ic = currentInputConnection
+        recordImeEditOrSuppressed(
+            ic = ic,
+            edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(text, System.currentTimeMillis())
+        ) {
+            InputHistoryRecordingEngine.onKeystroke(text)
+        }
+        ic?.commitText(text, 1)
+        lastLocalCommitCode = 0
+        lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+        scheduleShadowDriftCheck()
+    }
+
+    fun onExternalInsert(text: String) {
+        if (text.isEmpty()) return
+        val ic = currentInputConnection
+        recordImeEditOrSuppressed(
+            ic = ic,
+            edit = InputHistoryRecordingEngine.PendingImeEdit.ExternalInsert(text, System.currentTimeMillis())
+        ) {
+            InputHistoryRecordingEngine.onExternalInsert(this, text)
+        }
+        ic?.commitText(text, 1)
+        lastLocalCommitCode = 0
+        lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+        flushShadowDriftCheck()
+    }
+
+    fun onSwipeText(text: String) {
+        onExternalInsert(text)
+    }
+
+    fun onClipboardChipInserted(text: String) {
+        onExternalInsert(text)
+    }
+
+    fun onSystemPaste(text: String) {
+        onExternalInsert(text)
+    }
+
+    fun onVoiceInput(text: String) {
+        onExternalInsert(text)
     }
 
     override fun reloadKeyboard() {
@@ -779,12 +1176,23 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         IhDebug.logSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        selectionStart = newSelStart
+        selectionEnd = newSelEnd
         if (newSelStart == newSelEnd) {
             keyboardView?.closeClipboardManager()
         }
-        updateShiftKeyState()
-        InputHistoryRecordingEngine.onCursorMoved(newSelStart)
-        InputHistoryRecordingEngine.onFieldOrSelectionUpdated(this, currentInputConnection)
+        val isRecentLetterCommit = newSelStart == newSelEnd &&
+            newSelStart == oldSelStart + 1 &&
+            lastLocalCommitCode > 0 &&
+            Character.isLetterOrDigit(lastLocalCommitCode) &&
+            (SystemClock.uptimeMillis() - lastLocalCommitTimeMs) < 200L
+        if (!isRecentLetterCommit) {
+            updateShiftKeyState()
+        }
+        if (!InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) {
+            InputHistoryRecordingEngine.onCursorMoved(newSelStart)
+            InputHistoryRecordingEngine.onFieldOrSelectionUpdated(this, currentInputConnection)
+        }
 
         if (composingWord.isNotEmpty() && (newSelStart != newSelEnd || oldSelStart != newSelStart)) {
             val textBefore = currentInputConnection?.getTextBeforeCursor(composingWord.length, 0)?.toString()
@@ -797,7 +1205,14 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
     override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
         super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
-        updateShiftKeyState()
+        val isRecentLocalCommit = lastLocalCommitCode != 0 &&
+            (SystemClock.uptimeMillis() - lastLocalCommitTimeMs) < 200L
+        if (!isRecentLocalCommit) {
+            updateShiftKeyState()
+        }
+        if (System.currentTimeMillis() - InputHistoryRecordingEngine.lastKeystrokeTimestamp > 200L) {
+            checkShadowDrift()
+        }
     }
 
     private fun moveCursor(moveRight: Boolean) {
@@ -1016,19 +1431,32 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
         val inputConnection = currentInputConnection ?: return
         val lengthToDelete = composingWord.length
-        if (lengthToDelete > 0) {
-            inputConnection.deleteSurroundingText(lengthToDelete, 0)
+        inputConnection.beginBatchEdit()
+        try {
+            if (lengthToDelete > 0) {
+                inputConnection.deleteSurroundingText(lengthToDelete, 0)
+            }
+            inputConnection.commitText("$word ", 1)
+        } finally {
+            inputConnection.endBatchEdit()
         }
-        inputConnection.commitText("$word ", 1)
-        InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$word ")
+        recordImeEditOrSuppressed(
+            ic = inputConnection,
+            edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(lengthToDelete, "$word ", System.currentTimeMillis())
+        ) {
+            InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$word ")
+        }
         SuggestionEngine.learnWord(this, word)
         SuggestionEngine.recordWordTransition(lastCommittedWord, word)
         lastCommittedWord = word
         composingWord.clear()
         lastAutocorrect = null
         keyboardView?.hideClipboardPasteChip()
+        lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
+        lastLocalCommitTimeMs = SystemClock.uptimeMillis()
         updateShiftKeyState()
         keyboardView?.performKeypressFeedback(MyKeyboard.KEYCODE_SPACE)
+        flushShadowDriftCheck()
 
         SuggestionEngine.getNextWordPredictionsAsync(word, null) { nextWords ->
             binding.root.post {
@@ -1058,17 +1486,31 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 Log.d("IME_DEBUG", "Applying autocorrect: '$word' -> '$correction'")
                 lastAutocorrect = AutocorrectRecord(word, correction, System.currentTimeMillis())
                 val lengthToDelete = word.length
-                inputConnection.deleteSurroundingText(lengthToDelete, 0)
-                inputConnection.commitText(correction, 1)
-                inputConnection.commitText(" ", 1)
-                InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$correction ")
+                inputConnection.beginBatchEdit()
+                try {
+                    inputConnection.deleteSurroundingText(lengthToDelete, 0)
+                    inputConnection.commitText("$correction ", 1)
+                } finally {
+                    inputConnection.endBatchEdit()
+                }
+                recordImeEditOrSuppressed(
+                    ic = inputConnection,
+                    edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(lengthToDelete, "$correction ", System.currentTimeMillis())
+                ) {
+                    InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$correction ")
+                }
                 SuggestionEngine.learnWord(this, correction)
                 correction
             } else {
                 Log.d("IME_DEBUG", "No autocorrect applied for '$word'")
                 lastAutocorrect = null
                 inputConnection.commitText(" ", 1)
-                InputHistoryRecordingEngine.onKeystroke(' ')
+                recordImeEditOrSuppressed(
+                    ic = inputConnection,
+                    edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
+                ) {
+                    InputHistoryRecordingEngine.onKeystroke(' ')
+                }
                 SuggestionEngine.learnWord(this, word)
                 word
             }
@@ -1156,10 +1598,51 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         }
     }
 
+    var userDismissedKeyboard: Boolean = false
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && isInputViewShown) {
+            userDismissedKeyboard = true
+            InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
+            if (!InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) {
+                InputHistoryRecordingEngine.onUserDismissedKeyboard(this)
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
+        val finishedPkg = activeInputPackage
+        InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
+        if (!InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) {
+            InputHistoryRecordingEngine.onFinishInput(
+                context = this,
+                userDismissed = userDismissedKeyboard,
+                expectedPackage = finishedPkg
+            )
+        }
+        userDismissedKeyboard = false
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
+        InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
+        InputHistoryRecordingEngine.flushPendingVersion(this)
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        org.fossify.keyboard.helpers.TouchPersonalizationManager.getInstance(this).flushOnPause()
-        InputHistoryRecordingEngine.onFinishInput(this)
+        shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
+        InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
+        InputHistoryRecordingEngine.flushPendingVersion(this)
+        try {
+            org.fossify.keyboard.helpers.TouchPersonalizationManager.getInstance(this).flushOnPause()
+        } catch (e: Exception) {
+            // Service unattached or in testing
+        }
         if (composingWord.isNotEmpty()) {
             SuggestionEngine.learnWord(this, composingWord.toString())
             SuggestionEngine.recordWordTransition(lastCommittedWord, composingWord.toString())
@@ -1173,7 +1656,15 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
     override fun onDestroy() {
         super.onDestroy()
+        shadowDriftHandler.removeCallbacksAndMessages(null)
         SuggestionEngine.clearRejections()
+        cachedInputView?.let { view ->
+            val parent = view.parent
+            if (parent is ViewGroup && isImeOwnedContainer(parent)) {
+                parent.removeView(view)
+            }
+        }
+        cachedInputView = null
     }
 
 

@@ -627,6 +627,10 @@ class MyKeyboardView @JvmOverloads constructor(
         feedbackManager.performHapticHandleMove(this)
     }
 
+    fun refreshFeedbackSystemState() {
+        feedbackManager.refreshSystemState()
+    }
+
     /**
      * Sets the state of the shift key of the keyboard, if any.
      * @param shifted whether or not to enable the state of the shift key
@@ -1080,6 +1084,9 @@ class MyKeyboardView @JvmOverloads constructor(
 
     private fun hideClipboardViews() {
         keyboardViewBinding?.apply {
+            if (clipboardValue.visibility == View.GONE && clipboardClear.visibility == View.GONE) {
+                return
+            }
             clipboardValue.beGone()
             clipboardValue.alpha = 0f
             clipboardClear.beGone()
@@ -1166,6 +1173,16 @@ class MyKeyboardView @JvmOverloads constructor(
         // Non-blocking listener notification
         mOnKeyboardActionListener?.onPress(key.code)
     }
+
+    override fun getActivePointerCount(): Int = mPointerTrackerPool.getActivePointerCount()
+
+    override fun getHysteresisFraction(): Float = PointerTrackerPool.DEFAULT_HYSTERESIS_FRACTION
+
+    override fun getPhantomMoveFraction(): Float = PointerTrackerPool.DEFAULT_PHANTOM_MOVE_FRACTION
+
+    override fun getTouchNoiseTimeThresholdMs(): Long = PointerTrackerPool.DEFAULT_TOUCH_NOISE_TIME_THRESHOLD_MS
+
+    override fun getTouchNoiseDistanceThresholdPx(): Float = PointerTrackerPool.DEFAULT_TOUCH_NOISE_DISTANCE_THRESHOLD_PX
 
     override fun getLongPressTimeoutMs(): Long {
         return settingsCache.longPressDelayMs
@@ -1254,6 +1271,18 @@ class MyKeyboardView @JvmOverloads constructor(
                 return
             }
             keyboardRenderer.showInViewPreview(keyIndex)
+        }
+    }
+
+    override fun dismissPreviewForKey(keyIndex: Int) {
+        if (keyIndex == NOT_A_KEY || keyboardRenderer.activePreviewKeyIndex != keyIndex) {
+            return
+        }
+        val topActiveIdx = mPointerTrackerPool.getTopActiveKeyIndex()
+        if (topActiveIdx != NOT_A_KEY && topActiveIdx != keyIndex) {
+            showPreview(topActiveIdx)
+        } else {
+            keyboardRenderer.dismissInViewPreview()
         }
     }
 

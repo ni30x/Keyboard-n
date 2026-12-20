@@ -15,7 +15,7 @@
         android:layout_height="wrap_content"
         android:alpha="0.8"
         android:lineSpacingMultiplier="1.2"
-        android:text="@string/history_locked_desc"
+        android:text="@string/unlock_with_app_password_desc"
         android:textSize="14sp" />
 
     <com.google.android.material.textfield.TextInputLayout
@@ -24,7 +24,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
-        android:hint="@string/enter_pin"
+        android:hint="@string/enter_vault_password"
         app:endIconMode="password_toggle">
 
         <com.google.android.material.textfield.TextInputEditText
@@ -32,9 +32,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:imeOptions="actionDone"
-            android:inputType="numberPassword"
-            android:letterSpacing="0.2"
-            android:maxLength="8" />
+            android:inputType="textPassword"
+            android:maxLength="64" />
 
     </com.google.android.material.textfield.TextInputLayout>
 
@@ -45,6 +44,7 @@
         android:layout_height="wrap_content"
         android:layout_gravity="center_horizontal"
         android:layout_marginTop="12dp"
+        android:minHeight="48dp"
         android:text="@string/use_biometrics"
         android:visibility="gone"
         app:icon="@drawable/ic_fingerprint_vector" />

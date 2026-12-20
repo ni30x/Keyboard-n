@@ -43,4 +43,26 @@ Experience typing like never before – efficient, personalized, and secure. Dow
 <img alt="App image" src="fastlane/metadata/android/en-US/images/phoneScreenshots/3_en-US.png" width="30%">
 </div>
 
+## Input Path Verification
+
+| # | Input Path | Method / Action | Resulting Event Path | Composite Session Key Format | Status |
+|---|---|---|---|---|---|
+| 1 | Standard Keystroke | `onKeystroke("a")` | `onKeystroke` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 2 | Backspace | `onBackspace()` | `onBackspace` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 3 | Word-Delete Gesture | `onWordDeleted(5)` | `onWordDeleted` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 4 | Suggestion Bar Accept | `onReplaceBeforeCursor(3, "hello ")` | `onReplaceBeforeCursor` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 5 | Space Autocorrect | `onReplaceBeforeCursor(4, "the ")` | `onReplaceBeforeCursor` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 6 | Autocorrect Reversal | `onReplaceBeforeCursor(4, "teh")` | `onReplaceBeforeCursor` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 7 | Double-Space Period | `onReplaceBeforeCursor(1, ". ")` | `onReplaceBeforeCursor` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 8 | Vietnamese Telex | `onReplaceBeforeCursor(1, "ệ")` | `onReplaceBeforeCursor` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 9 | Swipe Input | `onKeystroke("quick")` | `onKeystroke` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 10 | Emoji Insert | `onKeystroke("😊")` | `onKeystroke` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 11 | Clipboard Chip Insert | `onExternalInsert("copied")` | `onExternalInsert` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 12 | System Paste | `onExternalInsert("pasted")` | `onExternalInsert` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 13 | Voice Input | `onExternalInsert("voice")` | `onExternalInsert` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 14 | Enter / IME Action | `onActionOrEnter(...)` | `onActionOrEnter` | `(userId, packageName, fieldFingerprint)` | **PASS (GAP RECORDED)** |
+| 15 | Cut / Select-All Delete | `onSelectionDeleted(13)` | `onSelectionReplaced` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+| 16 | Cursor Move | `onCursorMoved(2)` | `onCursorMoved` | `(userId, packageName, fieldFingerprint)` | **PASS** |
+
+
 

@@ -13,7 +13,8 @@ sealed class TimeBlockedItem {
         val appPackage: String,
         val appLabel: String,
         val sessionCount: Int,
-        var isExpanded: Boolean = false
+        var isExpanded: Boolean = false,
+        val sessions: List<SessionWithDeletions> = emptyList()
     ) : TimeBlockedItem()
 
     data class SessionEntry(

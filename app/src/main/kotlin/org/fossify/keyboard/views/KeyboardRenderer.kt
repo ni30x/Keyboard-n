@@ -172,6 +172,12 @@ class KeyboardRenderer(
     private var mTopSmallNumberMarginHeight: Float = 8f
 
     private var mPalette: Material3Palette? = null
+    private var mCachedRegularTypeface: Typeface? = null
+    private var mCachedBoldTypeface: Typeface? = null
+    private var mNumpadBackspaceBg: Drawable? = null
+    private var mNumpadEnterBg: Drawable? = null
+    private var mPillKeyBg: Drawable? = null
+    private var mSpaceKeyBg: Drawable? = null
 
     /**
      * Updates styling colors and typography specifications.
@@ -234,6 +240,11 @@ class KeyboardRenderer(
         }
 
         val customTypeface = FontHelper.getTypeface(context)
+        if (mCachedRegularTypeface !== customTypeface) {
+            mCachedRegularTypeface = customTypeface
+            mCachedBoldTypeface = Typeface.create(customTypeface, Typeface.BOLD)
+        }
+        val boldTypeface = mCachedBoldTypeface ?: customTypeface
         val isNumPad = keyboard?.isNumberPad == true
 
         for (i in keys.indices) {
@@ -289,7 +300,7 @@ class KeyboardRenderer(
                         info.labelTypeface = customTypeface
                     } else if (adjustedLabel.length > 1) {
                         info.labelTextSize = mLabelTextSize
-                        info.labelTypeface = Typeface.create(customTypeface, Typeface.BOLD)
+                        info.labelTypeface = boldTypeface
                     } else if (isNumPad) {
                         info.labelTextSize = 24f * context.resources.displayMetrics.scaledDensity
                         info.labelTypeface = customTypeface
@@ -729,17 +740,28 @@ class KeyboardRenderer(
         }
     }
 
-    private fun getNumpadBackspaceBackground(): Drawable? =
-        ContextCompat.getDrawable(context, R.drawable.keyboard_numpad_backspace_background)
+    private fun getNumpadBackspaceBackground(): Drawable? {
+        return mNumpadBackspaceBg ?: ContextCompat.getDrawable(context, R.drawable.keyboard_numpad_backspace_background)?.also {
+            mNumpadBackspaceBg = it
+        }
+    }
 
-    private fun getNumpadEnterBackground(): Drawable? =
-        ContextCompat.getDrawable(context, R.drawable.keyboard_numpad_enter_background)
+    private fun getNumpadEnterBackground(): Drawable? {
+        return mNumpadEnterBg ?: ContextCompat.getDrawable(context, R.drawable.keyboard_numpad_enter_background)?.also {
+            mNumpadEnterBg = it
+        }
+    }
 
-    private fun getPillKeyBackground(): Drawable? =
-        ContextCompat.getDrawable(context, R.drawable.keyboard_pill_key_background)
+    private fun getPillKeyBackground(): Drawable? {
+        return mPillKeyBg ?: ContextCompat.getDrawable(context, R.drawable.keyboard_pill_key_background)?.also {
+            mPillKeyBg = it
+        }
+    }
 
     private fun getSpaceKeyBackground(): Drawable? {
         if (mShowKeyBorders) return mKeyBackgroundDrawable
-        return ContextCompat.getDrawable(context, R.drawable.keyboard_space_background)
+        return mSpaceKeyBg ?: ContextCompat.getDrawable(context, R.drawable.keyboard_space_background)?.also {
+            mSpaceKeyBg = it
+        }
     }
 }

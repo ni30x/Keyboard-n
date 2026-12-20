@@ -61,7 +61,7 @@ class GlideTraceTracker(
         downY = y
         downTimeMs = eventTime
         initialKey = key
-        glideThresholdPx = (keyWidthPx * 0.40f).coerceAtLeast(25f)
+        glideThresholdPx = (keyWidthPx * 0.65f).coerceAtLeast(42f)
     }
 
     /**
@@ -69,6 +69,10 @@ class GlideTraceTracker(
      * Switches to glide mode once drag distance crosses threshold.
      */
     fun onMove(event: MotionEvent, keyDetector: KeyDetector?): Boolean {
+        if (event.pointerCount > 1) {
+            cancel()
+            return false
+        }
         val x = event.x
         val y = event.y
 

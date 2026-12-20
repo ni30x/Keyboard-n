@@ -39,7 +39,7 @@ object HistoryBackupManager {
         val dao = db.inputHistoryDao()
         val deletionDao = db.deletionEventDao()
 
-        val allSessions = dao.getAllSessionsList()
+        val allSessions = dao.getAllSessionsList().filter { !it.is_password_entry }
         if (allSessions.isEmpty()) {
             return 0
         }
@@ -171,7 +171,10 @@ object HistoryBackupManager {
         var mergedCount = 0
         db.runInTransaction {
             for (item in payload.sessions) {
-                val session = item.session
+                val session = item.session.sanitizedForImport()
+                if (session.is_password_entry) {
+                    continue
+                }
                 val deletions = item.deletions
 
                 // Insert or replace session by ID

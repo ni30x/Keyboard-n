@@ -19,11 +19,13 @@ interface PointerTrackerDelegate {
     fun onSpaceSlide(dx: Float)
     fun setKeyPressed(keyIndex: Int, pressed: Boolean)
     fun showPreview(keyIndex: Int)
+    fun dismissPreviewForKey(keyIndex: Int) = showPreview(PointerTracker.NOT_A_KEY)
+    fun getActivePointerCount(): Int = 1
     fun isGlideTypingEnabled(): Boolean = false
-    fun getHysteresisFraction(): Float = 0.25f
-    fun getPhantomMoveFraction(): Float = 0.25f
-    fun getTouchNoiseTimeThresholdMs(): Long = 40L
-    fun getTouchNoiseDistanceThresholdPx(): Float = 25f
+    fun getHysteresisFraction(): Float = 0.35f
+    fun getPhantomMoveFraction(): Float = 1.50f
+    fun getTouchNoiseTimeThresholdMs(): Long = 12L
+    fun getTouchNoiseDistanceThresholdPx(): Float = 10f
     fun getLongPressTimeoutMs(): Long = 300L
     val glideTraceTracker: GlideTraceTracker? get() = null
     fun getKeyDetector(): KeyDetector? = null
@@ -153,7 +155,11 @@ class PointerTracker(
                 delegate.onKeyPressFeedback(key)
 
                 val keyWidth = key.width.toFloat()
-                delegate.glideTraceTracker?.onDown(x, y, eventTime, key, keyWidth)
+                if (delegate.getActivePointerCount() <= 1) {
+                    delegate.glideTraceTracker?.onDown(x, y, eventTime, key, keyWidth)
+                } else {
+                    delegate.glideTraceTracker?.cancel()
+                }
 
                 if (key.repeatable && key.code != MyKeyboard.KEYCODE_SPACE) {
                     isRepeating = true
@@ -180,7 +186,7 @@ class PointerTracker(
     fun onMove(x: Float, y: Float, eventTime: Long, event: android.view.MotionEvent? = null) {
         if (!isDown || hasVirtualReleased) return
 
-        if (event != null && delegate.isGlideTypingEnabled()) {
+        if (event != null && delegate.isGlideTypingEnabled() && delegate.getActivePointerCount() <= 1 && event.pointerCount <= 1) {
             val tracker = delegate.glideTraceTracker
             if (tracker != null) {
                 val isGlideActive = tracker.onMove(event, delegate.getKeyDetector())
@@ -316,53 +322,57 @@ class PointerTracker(
 
         // If previously virtual-released by rollover, skip committing again
         if (hasVirtualReleased) {
-            if (currentKeyIndex != NOT_A_KEY) {
-                delegate.setKeyPressed(currentKeyIndex, false)
+            val releasedIdx = currentKeyIndex
+            if (releasedIdx != NOT_A_KEY) {
+                delegate.setKeyPressed(releasedIdx, false)
             }
-            delegate.showPreview(NOT_A_KEY)
+            delegate.dismissPreviewForKey(releasedIdx)
             currentKeyIndex = NOT_A_KEY
             return
         }
 
         // If tap was cancelled by sliding off key, do not commit
         if (isSlidOff) {
-            delegate.showPreview(NOT_A_KEY)
+            delegate.dismissPreviewForKey(currentKeyIndex)
             currentKeyIndex = NOT_A_KEY
             return
         }
 
         // If long press fired, alternates were already shown/handled
         if (hasLongPressed) {
-            if (currentKeyIndex != NOT_A_KEY) {
-                delegate.setKeyPressed(currentKeyIndex, false)
+            val releasedIdx = currentKeyIndex
+            if (releasedIdx != NOT_A_KEY) {
+                delegate.setKeyPressed(releasedIdx, false)
             }
-            delegate.showPreview(NOT_A_KEY)
+            delegate.dismissPreviewForKey(releasedIdx)
             currentKeyIndex = NOT_A_KEY
             return
         }
 
         // If repeatable key, repeat timer already handled commits
         if (isRepeating) {
-            if (currentKeyIndex != NOT_A_KEY) {
-                delegate.setKeyPressed(currentKeyIndex, false)
+            val releasedIdx = currentKeyIndex
+            if (releasedIdx != NOT_A_KEY) {
+                delegate.setKeyPressed(releasedIdx, false)
             }
-            delegate.showPreview(NOT_A_KEY)
+            delegate.dismissPreviewForKey(releasedIdx)
             currentKeyIndex = NOT_A_KEY
             return
         }
 
         // Normal key commit on UP
-        val key = delegate.getKey(currentKeyIndex)
-        if (key != null && currentKeyIndex != NOT_A_KEY) {
-            delegate.setKeyPressed(currentKeyIndex, false)
-            delegate.showPreview(NOT_A_KEY)
+        val releasedIdx = currentKeyIndex
+        val key = delegate.getKey(releasedIdx)
+        if (key != null && releasedIdx != NOT_A_KEY) {
+            delegate.setKeyPressed(releasedIdx, false)
+            delegate.dismissPreviewForKey(releasedIdx)
             delegate.onKeyCommit(key, downX, downY)
         }
         currentKeyIndex = NOT_A_KEY
     }
 
     /**
-     * Executes a virtual release on this pointer (triggered by rollover when a newer pointer lifts).
+     * Executes a virtual release on this pointer (triggered by rollover when a newer pointer presses or lifts).
      */
     fun onVirtualRelease(eventTime: Long) {
         cancelTimers()
@@ -370,14 +380,17 @@ class PointerTracker(
         if (!isDown || hasVirtualReleased || isSlidOff || hasLongPressed || isSlidingSpace) return
         hasVirtualReleased = true
 
-        if (!isRepeating && currentKeyIndex != NOT_A_KEY) {
-            val key = delegate.getKey(currentKeyIndex)
-            if (key != null) {
-                delegate.setKeyPressed(currentKeyIndex, false)
-                delegate.onKeyCommit(key, downX, downY)
+        val releasedIdx = currentKeyIndex
+        if (releasedIdx != NOT_A_KEY) {
+            delegate.setKeyPressed(releasedIdx, false)
+            if (!isRepeating) {
+                val key = delegate.getKey(releasedIdx)
+                if (key != null) {
+                    delegate.onKeyCommit(key, downX, downY)
+                }
             }
         }
-        delegate.showPreview(NOT_A_KEY)
+        delegate.dismissPreviewForKey(releasedIdx)
     }
 
     /**

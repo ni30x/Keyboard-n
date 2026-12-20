@@ -47,7 +47,7 @@ val Context.safeStorageContext: Context
 
 val Context.isDeviceInDirectBootMode: Boolean
     get() {
-        val userManager = getSystemService(Context.USER_SERVICE) as UserManager
+        val userManager = getSystemService(Context.USER_SERVICE) as? UserManager ?: return false
         return isNougatPlus() && !userManager.isUserUnlocked
     }
 

@@ -2,16 +2,13 @@ package org.fossify.keyboard.adapters
 
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.BackgroundColorSpan
-import android.text.style.ForegroundColorSpan
-import android.text.style.StrikethroughSpan
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 import org.fossify.keyboard.databinding.ItemInputHistorySessionBinding
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
+import org.fossify.keyboard.helpers.SessionDeletionUiHelper
+import org.fossify.keyboard.helpers.SessionDeletionUiState
 import org.fossify.keyboard.models.SessionWithDeletions
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -22,6 +19,7 @@ class InputHistoryAdapter(
 ) : RecyclerView.Adapter<InputHistoryAdapter.ViewHolder>() {
 
     private val dateFormat = SimpleDateFormat("MMM d, yyyy · HH:mm:ss", Locale.getDefault())
+    private val deletionUiState = SessionDeletionUiState()
 
     fun updateItems(newItems: List<SessionWithDeletions>) {
         items = newItems
@@ -74,56 +72,22 @@ class InputHistoryAdapter(
             // Timestamp
             binding.sessionTimestamp.text = dateFormat.format(Date(session.start_timestamp))
 
-            // Deletions count summary
-            val delCount = deletions.size
-            binding.sessionDeletionsCount.text = when (delCount) {
-                0 -> "No deletions"
-                1 -> "1 deletion recorded"
-                else -> "$delCount deletions recorded"
-            }
-
-            // Non-destructive deletion ledger rendering:
-            // Interleaved text with deleted spans rendered in Red at original positions with NO reflow
-            val fullText = session.final_text
-            if (fullText.isEmpty()) {
-                binding.sessionContentText.text = "(empty session)"
-                binding.sessionContentText.alpha = 0.5f
-            } else {
-                binding.sessionContentText.alpha = 1.0f
-                val spannable = SpannableStringBuilder(fullText)
-
-                val redColor = Color.parseColor("#E53935")
-                val redBgColor = Color.parseColor("#26E53935")
-
-                for (deletion in deletions) {
-                    val start = deletion.position
-                    val len = deletion.char_or_word.length
-                    val end = (start + len).coerceAtMost(fullText.length)
-
-                    if (start in 0 until fullText.length && end > start) {
-                        spannable.setSpan(
-                            ForegroundColorSpan(redColor),
-                            start,
-                            end,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
-                        spannable.setSpan(
-                            StrikethroughSpan(),
-                            start,
-                            end,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
-                        spannable.setSpan(
-                            BackgroundColorSpan(redBgColor),
-                            start,
-                            end,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
+            SessionDeletionUiHelper.bindNonPasswordSession(
+                views = SessionDeletionUiHelper.Views(
+                    deletionsCountView = binding.sessionDeletionsCount,
+                    contentTextView = binding.sessionContentText,
+                    toggleShowDeletedButton = binding.btnToggleShowDeleted
+                ),
+                session = session,
+                deletions = deletions,
+                uiState = deletionUiState,
+                onRequestRebind = {
+                    val pos = bindingAdapterPosition
+                    if (pos != RecyclerView.NO_POSITION) {
+                        notifyItemChanged(pos)
                     }
                 }
-
-                binding.sessionContentText.text = spannable
-            }
+            )
         }
     }
 }
