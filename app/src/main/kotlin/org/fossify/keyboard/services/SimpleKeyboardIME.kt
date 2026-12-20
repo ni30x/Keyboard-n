@@ -387,13 +387,26 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         SuggestionEngine.onStartSession(pkg, inputType)
         val ic = currentInputConnection
         var initialCursorPos: Int? = null
+        var windowOffset = 0
+        var isTruncatedWindow = false
         val initialText = if (ic != null) {
             val before = ic.getTextBeforeCursor(2000, 0)
             val after = ic.getTextAfterCursor(2000, 0)
             if (before == null && after == null) {
                 null
             } else {
-                initialCursorPos = before?.length ?: 0
+                val beforeLen = before?.length ?: 0
+                val afterLen = after?.length ?: 0
+                val truncatedLeft = beforeLen >= 2000
+                val truncatedRight = afterLen >= 2000
+                isTruncatedWindow = truncatedLeft || truncatedRight
+                initialCursorPos = beforeLen
+                val absSelStart = attribute?.initialSelStart?.takeIf { it >= 0 }
+                windowOffset = if (truncatedLeft && absSelStart != null) {
+                    (absSelStart - beforeLen).coerceAtLeast(0)
+                } else {
+                    0
+                }
                 "${before ?: ""}${after ?: ""}"
             }
         } else null
@@ -426,7 +439,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             attribute = attribute,
             initialFieldText = initialText,
             initialCursorPos = initialCursorPos,
-            isCoordinatedAccessibility = accessibilityPrimary && !isPasswordSessionForIme
+            isCoordinatedAccessibility = accessibilityPrimary && !isPasswordSessionForIme,
+            windowStartOffset = windowOffset,
+            isTruncatedWindow = isTruncatedWindow
         )
         composingWord.clear()
         lastCommittedWord = ""
@@ -464,13 +479,27 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         if (InputHistoryRecordingEngine.isRecordingActive) return
         val editorInfo = currentInputEditorInfo ?: return
         var cursorPos: Int? = null
+        var windowOffset = 0
+        var isTruncatedWindow = false
         val initialText = if (ic != null) {
             val before = try { ic.getTextBeforeCursor(2000, 0) } catch (_: Exception) { null }
             val after = try { ic.getTextAfterCursor(2000, 0) } catch (_: Exception) { null }
             if (before == null && after == null) {
                 null
             } else {
-                cursorPos = before?.length ?: 0
+                val beforeLen = before?.length ?: 0
+                val afterLen = after?.length ?: 0
+                val truncatedLeft = beforeLen >= 2000
+                val truncatedRight = afterLen >= 2000
+                isTruncatedWindow = truncatedLeft || truncatedRight
+                cursorPos = beforeLen
+                val absSelStart = selectionStart.takeIf { it >= 0 }
+                    ?: editorInfo.initialSelStart.takeIf { it >= 0 }
+                windowOffset = if (truncatedLeft && absSelStart != null) {
+                    (absSelStart - beforeLen).coerceAtLeast(0)
+                } else {
+                    0
+                }
                 "${before ?: ""}${after ?: ""}"
             }
         } else null
@@ -478,7 +507,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             context = this,
             attribute = editorInfo,
             initialFieldText = initialText,
-            initialCursorPos = cursorPos
+            initialCursorPos = cursorPos,
+            windowStartOffset = windowOffset,
+            isTruncatedWindow = isTruncatedWindow
         )
     }
 
@@ -500,7 +531,10 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     }
 
     private fun checkShadowDrift() {
-        if (!InputHistoryRecordingEngine.isRecordingActive || InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) return
+        if (!InputHistoryRecordingEngine.isRecordingActive ||
+            InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this) ||
+            InputHistoryRecordingEngine.isSurroundingTextTruncated
+        ) return
         val ic = currentInputConnection ?: return
         val bufferLen = InputHistoryRecordingEngine.getWorkingBufferLength()
         val n = (bufferLen + 32).coerceAtLeast(64)
@@ -641,20 +675,22 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                         selectionEnd = selectionStart
                     }
                     val count = getCountToDelete(inputConnection)
-                    // Allowed repair 3: Wire onWordDeleted for multi-character deletion (e.g. compound emoji/grapheme)
-                    val deleteEdit = if (count > 1) {
-                        InputHistoryRecordingEngine.PendingImeEdit.WordDelete(count, System.currentTimeMillis())
-                    } else {
-                        InputHistoryRecordingEngine.PendingImeEdit.Backspace(System.currentTimeMillis())
-                    }
-                    recordImeEditOrSuppressed(ic = inputConnection, edit = deleteEdit) {
-                        if (count > 1) {
-                            InputHistoryRecordingEngine.onWordDeleted(this, count)
+                    if (count > 0) {
+                        // Allowed repair 3: Wire onWordDeleted for multi-character deletion (e.g. compound emoji/grapheme)
+                        val deleteEdit = if (count > 1) {
+                            InputHistoryRecordingEngine.PendingImeEdit.WordDelete(count, System.currentTimeMillis())
                         } else {
-                            InputHistoryRecordingEngine.onBackspace(this)
+                            InputHistoryRecordingEngine.PendingImeEdit.Backspace(System.currentTimeMillis())
                         }
+                        recordImeEditOrSuppressed(ic = inputConnection, edit = deleteEdit) {
+                            if (count > 1) {
+                                InputHistoryRecordingEngine.onWordDeleted(this, count)
+                            } else {
+                                InputHistoryRecordingEngine.onBackspace(this)
+                            }
+                        }
+                        inputConnection.deleteSurroundingText(count, 0)
                     }
-                    inputConnection.deleteSurroundingText(count, 0)
                 } else {
                     IhDebug.logBypass("selected_text_delete", selectedText!!.length)
                     recordImeEditOrSuppressed(
@@ -880,7 +916,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     return
                 } else {
                     if (code == MyKeyboard.KEYCODE_SPACE) {
-                        Log.d("IME_DEBUG", "Space pressed, composingWord='$composingWord'")
+                        Log.d("IME_DEBUG", "Space pressed, composingLen=${composingWord.length}")
                         keyboardView?.hideClipboardPasteChip()
                         if (composingWord.isNotEmpty()) {
                             handleSpaceAutoCorrection(inputConnection)
@@ -944,9 +980,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                         collapseQuickActions()
                         composingWord.append(codeChar)
                         val query = composingWord.toString()
-                        Log.d("IME_DEBUG", "Letter typed: '$codeChar', new composingWord='$query'")
+                        Log.d("IME_DEBUG", "Letter typed, composingLen=${query.length}")
                         SuggestionEngine.getSuggestionsAsync(query, lastCommittedWord.ifEmpty { null }) { suggestions ->
-                            Log.d("IME_DEBUG", "Suggestions received for '$query': $suggestions")
+                            Log.d("IME_DEBUG", "Suggestions received: queryLen=${query.length} count=${suggestions.size}")
                             binding.root.post { showSuggestions(suggestions) }
                         }
                     } else {
@@ -1039,7 +1075,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         }
 
         val prevText = inputConnection.getTextBeforeCursor(8, 0)
-
+        if (prevText != null && prevText.isEmpty()) {
+            return 0
+        }
 
         if (!TextUtils.isEmpty(prevText)) {
             return breakIterator?.let {
@@ -1473,7 +1511,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
     private fun handleSpaceAutoCorrection(inputConnection: InputConnection) {
         val word = composingWord.toString()
-        Log.d("IME_DEBUG", "handleSpaceAutoCorrection called for word='$word'")
+        Log.d("IME_DEBUG", "handleSpaceAutoCorrection called: wordLen=${word.length}")
         if (word.isEmpty()) return
 
         val correction = try {
@@ -1485,7 +1523,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
         val committed = try {
             if (correction != null && correction != word) {
-                Log.d("IME_DEBUG", "Applying autocorrect: '$word' -> '$correction'")
+                Log.d("IME_DEBUG", "Applying autocorrect: wordLen=${word.length} correctionLen=${correction.length}")
                 lastAutocorrect = AutocorrectRecord(word, correction, System.currentTimeMillis())
                 val lengthToDelete = word.length
                 inputConnection.beginBatchEdit()
@@ -1504,7 +1542,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 SuggestionEngine.learnWord(this, correction)
                 correction
             } else {
-                Log.d("IME_DEBUG", "No autocorrect applied for '$word'")
+                Log.d("IME_DEBUG", "No autocorrect applied: wordLen=${word.length}")
                 lastAutocorrect = null
                 inputConnection.commitText(" ", 1)
                 recordImeEditOrSuppressed(
@@ -1533,7 +1571,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         // Fetch next word predictions safely
         try {
             SuggestionEngine.getNextWordPredictionsAsync(committed, null) { nextWords ->
-                Log.d("IME_DEBUG", "Next word predictions for '$committed': $nextWords")
+                Log.d("IME_DEBUG", "Next word predictions: wordLen=${committed.length} count=${nextWords.size}")
                 binding.root.post {
                     if (nextWords.isNotEmpty()) {
                         showSuggestions(nextWords)
@@ -1548,7 +1586,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     }
 
     private fun showSuggestions(suggestions: List<String>) {
-        Log.d("IME_DEBUG", "showSuggestions called with: $suggestions")
+        Log.d("IME_DEBUG", "showSuggestions called: count=${suggestions.size}")
         PredictiveTouchTargetEngine.updateComposingPrefix(composingWord.toString())
         if (suggestions.isEmpty() || suggestions.all { it.isEmpty() }) {
             hideSuggestions()

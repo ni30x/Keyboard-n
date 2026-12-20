@@ -57,9 +57,6 @@ object InputHistoryRecordingEngine {
     var liveState: LiveState = LiveState.ACTIVE
         private set
 
-    // App-switch detection window threshold
-    const val APP_SWITCH_WINDOW_MS = 300L
-
     data class PendingDeletion(
         val char_or_word: String,
         val position: Int,
@@ -301,6 +298,14 @@ object InputHistoryRecordingEngine {
     private var sessionFieldKey: String = ""
 
     @Volatile
+    var surroundingTextWindowOffset: Int = 0
+        private set
+
+    @Volatile
+    var isSurroundingTextTruncated: Boolean = false
+        private set
+
+    @Volatile
     var isSessionPaused: Boolean = false
         private set
 
@@ -323,6 +328,14 @@ object InputHistoryRecordingEngine {
     @Volatile
     var lastClosedSessionLifecycleId: String = ""
         private set
+
+    private val closeSequenceCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+    @Volatile
+    private var lastClosedSessionSequence: Long = 0L
+
+    @Volatile
+    private var lastTerminalRowSequence: Long = 0L
 
     @Volatile
     var mergedFromSessionId: Long = 0L
@@ -525,6 +538,8 @@ object InputHistoryRecordingEngine {
         initialFieldText: String?
     ): Boolean {
         if (initialFieldText.isNullOrEmpty()) return false
+        // Never revive a finalized discarded session as an editable draft
+        if (candidateStatus == STATUS_DISCARDED) return false
         val terminalCompletedStatuses = setOf(STATUS_SENT, STATUS_DISCARDED, STATUS_SUBMITTED_QUERY)
         if (candidateStatus !in terminalCompletedStatuses) {
             return true
@@ -630,7 +645,7 @@ object InputHistoryRecordingEngine {
         testSpy?.onEventRecorded(path, textDelta, shadow, key)
 
         if (BuildConfig.DEBUG) {
-            Log.d("AuditEngine", auditLastEvent())
+            Log.d("AuditEngine", "$path | deltaLen=${textDelta.length} | shadowLen=${shadow.length} | key=$key")
         }
     }
 
@@ -662,7 +677,7 @@ object InputHistoryRecordingEngine {
             val key = sessionFieldKey
             val now = System.currentTimeMillis()
             if (BuildConfig.DEBUG && !isCurrentSessionPassword) {
-                Log.d("ShadowDrift", "expected=$expected actual=$actualStr sessionKey=$key")
+                Log.d("ShadowDrift", "expectedLen=${expected.length} actualLen=${actualStr.length} sessionKey=$key")
             }
 
             var actionTaken = "reconcile"
@@ -674,7 +689,8 @@ object InputHistoryRecordingEngine {
                 if (context != null) {
                     saveCheckpoint(context, STATUS_DRAFT)
                 }
-                // Rotate lifecycle ID so new text typed after clear does not overwrite the checkpointed draft
+                // Rotate lifecycle ID AND session token so old async DB callbacks cannot contaminate the new lifecycle
+                activeSessionToken++
                 currentLifecycleId = java.util.UUID.randomUUID().toString()
                 workingBuffer?.clear()
                 liveCharIndices.clear()
@@ -683,8 +699,13 @@ object InputHistoryRecordingEngine {
                 needsDeletionResync = false
                 charCounter = 0
                 cursorPosition = 0
+                surroundingTextWindowOffset = 0
+                isSurroundingTextTruncated = false
                 currentSessionRowId = 0L
                 currentCheckpointRowId = 0L
+                sessionStartTimestamp = now
+                lastCheckpointTimestamp = 0L
+                lastCheckpointKeystrokeCount = 0
                 lastVersionText = ""
                 lastVersionAt = now
                 CaptureDiagnostics.record(
@@ -795,6 +816,7 @@ object InputHistoryRecordingEngine {
                 if (context != null) {
                     saveCheckpoint(context, STATUS_DRAFT)
                 }
+                activeSessionToken++
                 currentLifecycleId = java.util.UUID.randomUUID().toString()
                 workingBuffer?.clear()
                 val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
@@ -810,6 +832,9 @@ object InputHistoryRecordingEngine {
                 needsDeletionResync = false
                 currentSessionRowId = 0L
                 currentCheckpointRowId = 0L
+                sessionStartTimestamp = now
+                lastCheckpointTimestamp = 0L
+                lastCheckpointKeystrokeCount = 0
                 lastVersionText = actualStr
                 lastVersionAt = now
                 isCurrentTextUncertain = true
@@ -949,7 +974,9 @@ object InputHistoryRecordingEngine {
         attribute: EditorInfo?,
         initialFieldText: String? = null,
         initialCursorPos: Int? = null,
-        isCoordinatedAccessibility: Boolean = false
+        isCoordinatedAccessibility: Boolean = false,
+        windowStartOffset: Int = 0,
+        isTruncatedWindow: Boolean = false
     ) {
         val now = System.currentTimeMillis()
         val ownPkg = try { context.packageName } catch (e: Exception) { "" }
@@ -1378,6 +1405,9 @@ object InputHistoryRecordingEngine {
             liveCharIndices.clear()
             pendingDeletions.clear()
 
+            surroundingTextWindowOffset = windowStartOffset.coerceAtLeast(0)
+            isSurroundingTextTruncated = isTruncatedWindow
+
             if (initialStr.isNotEmpty()) {
                 workingBuffer = StringBuilder(initialStr)
                 charCounter = initialStr.length
@@ -1386,7 +1416,8 @@ object InputHistoryRecordingEngine {
                 }
                 cursorPosition = when {
                     initialCursorPos != null -> initialCursorPos.coerceIn(0, initialStr.length)
-                    attribute != null && attribute.initialSelStart > 0 -> attribute.initialSelStart.coerceIn(0, initialStr.length)
+                    attribute != null && attribute.initialSelStart > 0 ->
+                        (attribute.initialSelStart - surroundingTextWindowOffset).coerceIn(0, initialStr.length)
                     else -> initialStr.length
                 }
             } else {
@@ -1605,7 +1636,9 @@ object InputHistoryRecordingEngine {
         context: Context,
         attribute: EditorInfo?,
         initialFieldText: String? = null,
-        initialCursorPos: Int? = null
+        initialCursorPos: Int? = null,
+        windowStartOffset: Int = 0,
+        isTruncatedWindow: Boolean = false
     ) {
         if (isRecordingActive || attribute == null) return
         val pkg = attribute.packageName?.trim().orEmpty()
@@ -1628,7 +1661,9 @@ object InputHistoryRecordingEngine {
             attribute = attribute,
             initialFieldText = initialFieldText,
             initialCursorPos = initialCursorPos,
-            isCoordinatedAccessibility = accessibilityPrimary && !isPasswordSessionForIme
+            isCoordinatedAccessibility = accessibilityPrimary && !isPasswordSessionForIme,
+            windowStartOffset = windowStartOffset,
+            isTruncatedWindow = isTruncatedWindow
         )
     }
 
@@ -2794,7 +2829,8 @@ object InputHistoryRecordingEngine {
 
     fun onCursorMoved(newPosition: Int) {
         synchronized(engineLock) {
-            cursorPosition = mapLiveIndexToBufferIndexLocked(newPosition)
+            val localPos = (newPosition - surroundingTextWindowOffset).coerceAtLeast(0)
+            cursorPosition = mapLiveIndexToBufferIndexLocked(localPos)
             recordAuditEvent("onCursorMoved", "<pos=$cursorPosition>")
         }
     }
@@ -2895,114 +2931,117 @@ object InputHistoryRecordingEngine {
             lastKeystrokeTimestamp = System.currentTimeMillis()
             lastActionWasSubmit = false
 
-            if (liveCharIndices.isNotEmpty()) {
-                val bufferPos = if (cursorPosition > 0 && cursorPosition <= (workingBuffer?.length ?: 0)) {
-                    val idxInList = liveCharIndices.indexOfLast { it < cursorPosition }
-                    if (idxInList != -1) {
-                        liveCharIndices.removeAt(idxInList)
-                    } else {
-                        liveCharIndices.removeAt(liveCharIndices.size - 1)
+            val buf = workingBuffer ?: return
+            if (liveCharIndices.isEmpty() || cursorPosition <= 0) return
+
+            val effectiveCursor = cursorPosition.coerceAtMost(buf.length)
+            val idxInList = liveCharIndices.indexOfLast { it < effectiveCursor }
+            if (idxInList == -1) return
+
+            val bufferPos = liveCharIndices.removeAt(idxInList)
+            var deletedStartPos = bufferPos
+            var deletedCount = 1
+            val deletedChar = StringBuilder()
+            val primaryChar = buf.getOrNull(bufferPos)
+            if (primaryChar != null) {
+                deletedChar.append(primaryChar)
+                // Keep UTF-16 surrogate pairs atomic (e.g., emoji) when adjacent live high surrogate precedes low surrogate
+                if (Character.isLowSurrogate(primaryChar) && idxInList > 0) {
+                    val prevBufPos = liveCharIndices[idxInList - 1]
+                    val prevChar = buf.getOrNull(prevBufPos)
+                    if (prevBufPos == bufferPos - 1 && prevChar != null && Character.isHighSurrogate(prevChar)) {
+                        liveCharIndices.removeAt(idxInList - 1)
+                        deletedChar.insert(0, prevChar)
+                        deletedStartPos = prevBufPos
+                        deletedCount = 2
                     }
-                } else {
-                    liveCharIndices.removeAt(liveCharIndices.size - 1)
                 }
-
-                val deletedChar = workingBuffer?.getOrNull(bufferPos)?.toString() ?: ""
-                if (charCounter > 0) {
-                    charCounter--
-                }
-                cursorPosition = bufferPos.coerceAtLeast(0)
-                isSequentialDeletion = true
-
-                if (!isCurrentSessionPassword) {
-                    pendingDeletions.add(
-                        PendingDeletion(
-                            char_or_word = deletedChar,
-                            position = bufferPos,
-                            deleted_at = System.currentTimeMillis()
-                        )
-                    )
-
-                    IhDebug.log(
-                        event = "onBackspace",
-                        sessionId = sessionStartTimestamp,
-                        charCounter = charCounter,
-                        bufferLen = workingBuffer?.length ?: 0,
-                        liveIndicesSize = liveCharIndices.size,
-                        deletionsSize = pendingDeletions.size,
-                        pkg = currentPackage,
-                        extra = "delPos=$bufferPos cursorPos=$cursorPosition"
-                    )
-                }
-
-                if (charCounter == 0) {
-                    closeSession(context, STATUS_DISCARDED)
-                }
-                if (!isCurrentSessionPassword) {
-                    recordAuditEvent("onBackspace", "<backspace>")
-                }
-                checkAndCommitVersion(context, false)
             }
+
+            charCounter = (charCounter - deletedCount).coerceAtLeast(0)
+            cursorPosition = deletedStartPos.coerceAtLeast(0)
+            isSequentialDeletion = true
+
+            if (!isCurrentSessionPassword) {
+                pendingDeletions.add(
+                    PendingDeletion(
+                        char_or_word = deletedChar.toString(),
+                        position = deletedStartPos,
+                        deleted_at = System.currentTimeMillis()
+                    )
+                )
+
+                IhDebug.log(
+                    event = "onBackspace",
+                    sessionId = sessionStartTimestamp,
+                    charCounter = charCounter,
+                    bufferLen = buf.length,
+                    liveIndicesSize = liveCharIndices.size,
+                    deletionsSize = pendingDeletions.size,
+                    pkg = currentPackage,
+                    extra = "delPos=$deletedStartPos deletedCount=$deletedCount cursorPos=$cursorPosition"
+                )
+            }
+
+            if (charCounter == 0) {
+                closeSession(context, STATUS_DISCARDED)
+            }
+            if (!isCurrentSessionPassword) {
+                recordAuditEvent("onBackspace", "<backspace>")
+            }
+            checkAndCommitVersion(context, false)
         }
     }
 
     /**
      * Non-destructive multi-character / word deletion.
-     * Respects cursor position for middle-of-text deletions.
+     * Respects cursor position for middle-of-text deletions and never removes characters after cursor.
      */
     fun onWordDeleted(context: Context, count: Int) {
         synchronized(engineLock) {
-            if (!isRecordingActive || liveCharIndices.isEmpty()) return
+            if (!isRecordingActive || count <= 0 || liveCharIndices.isEmpty()) return
             cancelPendingEmpty()
 
             lastKeystrokeTimestamp = System.currentTimeMillis()
             lastActionWasSubmit = false
 
             val buf = workingBuffer ?: return
-            val numToDelete = count.coerceAtMost(liveCharIndices.size)
+            if (cursorPosition <= 0) return
+
+            val effectiveCursor = cursorPosition.coerceAtMost(buf.length)
+            val liveIndicesBeforeCursor = liveCharIndices.indices.filter { liveCharIndices[it] < effectiveCursor }
+            if (liveIndicesBeforeCursor.isEmpty()) return
+
+            val countToDelete = count.coerceAtMost(liveIndicesBeforeCursor.size)
+            val toRemoveFromList = liveIndicesBeforeCursor.takeLast(countToDelete).toMutableList()
+
+            // Avoid splitting a UTF-16 surrogate pair at the leading edge of a word deletion
+            val earliestListIdx = toRemoveFromList.first()
+            val earliestBufPos = liveCharIndices[earliestListIdx]
+            val earliestChar = buf.getOrNull(earliestBufPos)
+            if (earliestChar != null && Character.isLowSurrogate(earliestChar) && earliestListIdx > 0) {
+                val prevBufPos = liveCharIndices[earliestListIdx - 1]
+                val prevChar = buf.getOrNull(prevBufPos)
+                if (prevBufPos == earliestBufPos - 1 && prevChar != null && Character.isHighSurrogate(prevChar)) {
+                    toRemoveFromList.add(0, earliestListIdx - 1)
+                }
+            }
+
             val deletedChars = StringBuilder()
             var startPos = -1
             var actualDeletedCount = 0
 
-            val isAtBufferEnd = cursorPosition >= buf.length || cursorPosition <= 0
-            if (isAtBufferEnd && cursorPosition >= buf.length) {
-                for (i in 0 until numToDelete) {
-                    val bufferPos = liveCharIndices.removeAt(liveCharIndices.size - 1)
-                    val ch = buf.getOrNull(bufferPos)
-                    if (ch != null) {
-                        deletedChars.insert(0, ch)
-                    }
-                    startPos = bufferPos
-                    actualDeletedCount++
+            for (listIdx in toRemoveFromList.reversed()) {
+                val bufferPos = liveCharIndices.removeAt(listIdx)
+                val ch = buf.getOrNull(bufferPos)
+                if (ch != null) {
+                    deletedChars.insert(0, ch)
                 }
-            } else {
-                val liveIndicesBeforeCursor = liveCharIndices.indices.filter { liveCharIndices[it] < cursorPosition }
-                if (liveIndicesBeforeCursor.isNotEmpty()) {
-                    val countToDelete = numToDelete.coerceAtMost(liveIndicesBeforeCursor.size)
-                    val toRemoveFromList = liveIndicesBeforeCursor.takeLast(countToDelete)
-                    for (listIdx in toRemoveFromList.reversed()) {
-                        val bufferPos = liveCharIndices.removeAt(listIdx)
-                        val ch = buf.getOrNull(bufferPos)
-                        if (ch != null) {
-                            deletedChars.insert(0, ch)
-                        }
-                        startPos = bufferPos
-                        actualDeletedCount++
-                    }
-                } else {
-                    for (i in 0 until numToDelete) {
-                        val bufferPos = liveCharIndices.removeAt(liveCharIndices.size - 1)
-                        val ch = buf.getOrNull(bufferPos)
-                        if (ch != null) {
-                            deletedChars.insert(0, ch)
-                        }
-                        startPos = bufferPos
-                        actualDeletedCount++
-                    }
-                }
+                startPos = bufferPos
+                actualDeletedCount++
             }
 
-            if (deletedChars.isNotEmpty()) {
+            if (actualDeletedCount > 0 && deletedChars.isNotEmpty()) {
                 charCounter = (charCounter - actualDeletedCount).coerceAtLeast(0)
                 cursorPosition = if (startPos >= 0) startPos else (cursorPosition - actualDeletedCount).coerceAtLeast(0)
                 isSequentialDeletion = true
@@ -3019,7 +3058,7 @@ object InputHistoryRecordingEngine {
                         event = "onWordDeleted",
                         sessionId = sessionStartTimestamp,
                         charCounter = charCounter,
-                        bufferLen = workingBuffer?.length ?: 0,
+                        bufferLen = buf.length,
                         liveIndicesSize = liveCharIndices.size,
                         deletionsSize = pendingDeletions.size,
                         pkg = currentPackage,
@@ -3768,24 +3807,32 @@ object InputHistoryRecordingEngine {
         }
 
         synchronized(engineLock) {
-            if (activeSessionToken == sessionToken) {
+            val isStillCurrentToken = activeSessionToken == sessionToken
+            if (isStillCurrentToken) {
                 currentSessionRowId = persistedRowId
                 if (dupChecked.record_kind == RECORD_KIND_CHECKPOINT) {
                     currentCheckpointRowId = persistedRowId
                 }
                 sessionStartTimestamp = persistedStartTs
             }
-            recordFieldLifecycleCacheLocked(
-                key = sessionKey,
-                lifecycleId = dupChecked.lifecycle_id,
-                rowId = persistedRowId,
-                startTimestamp = persistedStartTs,
-                lastText = dupChecked.final_text,
-                status = dupChecked.status,
-                updatedAt = dupChecked.end_timestamp,
-                isPasswordEntry = dupChecked.is_password_entry,
-                vaultEntryId = dupChecked.vault_entry_id
-            )
+            val existingCached = fieldLifecycleCache[sessionKey]
+            val allowCacheUpdate = isStillCurrentToken ||
+                existingCached == null ||
+                existingCached.lifecycleId == dupChecked.lifecycle_id ||
+                dupChecked.end_timestamp >= existingCached.updatedAt
+            if (allowCacheUpdate) {
+                recordFieldLifecycleCacheLocked(
+                    key = sessionKey,
+                    lifecycleId = dupChecked.lifecycle_id,
+                    rowId = persistedRowId,
+                    startTimestamp = persistedStartTs,
+                    lastText = dupChecked.final_text,
+                    status = dupChecked.status,
+                    updatedAt = dupChecked.end_timestamp,
+                    isPasswordEntry = dupChecked.is_password_entry,
+                    vaultEntryId = dupChecked.vault_entry_id
+                )
+            }
         }
         return persistedRowId
     }
@@ -4460,9 +4507,66 @@ object InputHistoryRecordingEngine {
         val effectiveFullText: String,
         val sessionKey: String,
         val sessionToken: Long,
+        val closeSequence: Long,
         val rawSecretToVault: String? = null,
         val resyncAllDeletions: List<PendingDeletion>? = null
     )
+
+    private fun recordLastClosedSessionLocked(
+        closeSequence: Long,
+        sessionKey: String,
+        rowId: Long,
+        endTimestamp: Long,
+        effectiveFullText: String,
+        resolvedLifecycle: String,
+        isPasswordEntry: Boolean,
+        status: String
+    ) {
+        if (closeSequence >= lastClosedSessionSequence) {
+            lastClosedSessionSequence = closeSequence
+            lastClosedSessionKey = sessionKey
+            lastClosedSessionRowId = rowId
+            lastClosedSessionTimestamp = endTimestamp
+            lastClosedSessionFinalText = effectiveFullText
+            lastClosedSessionLifecycleId = resolvedLifecycle
+        }
+        val isRetryEligible = !isPasswordEntry && status in setOf(
+            STATUS_CLEARED_UNKNOWN,
+            STATUS_SEND_FAILED_SUSPECTED,
+            STATUS_DISCARDED,
+            STATUS_SUBMITTED_QUERY
+        )
+        if (isRetryEligible && closeSequence >= lastTerminalRowSequence) {
+            lastTerminalRowSequence = closeSequence
+            lastTerminalRowId = rowId
+        }
+    }
+
+    internal fun recordLastClosedSessionForTest(
+        closeSequence: Long,
+        sessionKey: String,
+        rowId: Long,
+        endTimestamp: Long,
+        effectiveFullText: String,
+        lifecycleId: String,
+        isPasswordEntry: Boolean = false,
+        status: String = STATUS_SENT
+    ) {
+        synchronized(engineLock) {
+            recordLastClosedSessionLocked(
+                closeSequence = closeSequence,
+                sessionKey = sessionKey,
+                rowId = rowId,
+                endTimestamp = endTimestamp,
+                effectiveFullText = effectiveFullText,
+                resolvedLifecycle = lifecycleId,
+                isPasswordEntry = isPasswordEntry,
+                status = status
+            )
+        }
+    }
+
+    internal fun nextCloseSequenceForTest(): Long = closeSequenceCounter.incrementAndGet()
 
     private fun closeSession(context: Context, status: String, finalizationReason: String = "unspecified") {
         pendingVersionDebounceJob?.cancel()
@@ -4524,6 +4628,7 @@ object InputHistoryRecordingEngine {
                 isPassword = isPassword
             )
 
+            val closeSequence = closeSequenceCounter.incrementAndGet()
             val retryEligibleTerminalStatuses = setOf(
                 STATUS_CLEARED_UNKNOWN,
                 STATUS_SEND_FAILED_SUSPECTED,
@@ -4534,10 +4639,12 @@ object InputHistoryRecordingEngine {
                 lastTerminalNormalizedText = normalizeForCompare(fullText)
                 lastTerminalTimestamp = endTimestamp
                 lastTerminalRowId = if (currentSessionRowId != 0L) currentSessionRowId else sessionStartTimestamp
+                lastTerminalRowSequence = closeSequence
             } else {
                 lastTerminalNormalizedText = null
                 lastTerminalRowId = null
                 lastTerminalTimestamp = 0L
+                lastTerminalRowSequence = closeSequence
             }
 
             recordFieldLifecycleCacheLocked(
@@ -4560,7 +4667,13 @@ object InputHistoryRecordingEngine {
                 emptyList()
             }
 
-            // Reset session state for subsequent input in the same field
+            // Reset session state for subsequent input in the same field.
+            // Always bump activeSessionToken so pending async DB callbacks for the closed session cannot mutate the next lifecycle.
+            activeSessionToken++
+            // Preserve currentLifecycleId ONLY for CLEARED_UNKNOWN / SEND_FAILED_SUSPECTED 30s exact-retry chaining.
+            if (finalStatus != STATUS_CLEARED_UNKNOWN && finalStatus != STATUS_SEND_FAILED_SUSPECTED) {
+                currentLifecycleId = java.util.UUID.randomUUID().toString()
+            }
             charCounter = 0
             workingBuffer?.clear()
             liveCharIndices.clear()
@@ -4581,6 +4694,8 @@ object InputHistoryRecordingEngine {
             lastVersionAt = 0L
             lastVersionText = ""
             cursorPosition = 0
+            surroundingTextWindowOffset = 0
+            isSurroundingTextTruncated = false
             sessionStartTimestamp = System.currentTimeMillis()
             mergedFromSessionId = 0L
             mergedPrefixText = ""
@@ -4598,6 +4713,7 @@ object InputHistoryRecordingEngine {
                 effectiveFullText = storedFinalText,
                 sessionKey = currentKey,
                 sessionToken = closingToken,
+                closeSequence = closeSequence,
                 rawSecretToVault = if (isPassword) fullText else null,
                 resyncAllDeletions = resyncList
             )
@@ -4610,14 +4726,16 @@ object InputHistoryRecordingEngine {
             val dupCheckedSession = checkAndAssignDuplicateGroup(null, closeData.session)
             val persistedSession = synchronized(engineLock) {
                 upsertTestCommittedSessionLocked(dupCheckedSession).also { added ->
-                    lastClosedSessionKey = closeData.sessionKey
-                    lastClosedSessionRowId = added.id
-                    lastClosedSessionTimestamp = closeData.session.end_timestamp
-                    lastClosedSessionFinalText = closeData.effectiveFullText
-                    lastClosedSessionLifecycleId = added.lifecycle_id
-                    if (!added.is_password_entry && closeData.session.status in setOf(STATUS_CLEARED_UNKNOWN, STATUS_SEND_FAILED_SUSPECTED, STATUS_DISCARDED, STATUS_SUBMITTED_QUERY)) {
-                        lastTerminalRowId = added.id
-                    }
+                    recordLastClosedSessionLocked(
+                        closeSequence = closeData.closeSequence,
+                        sessionKey = closeData.sessionKey,
+                        rowId = added.id,
+                        endTimestamp = closeData.session.end_timestamp,
+                        effectiveFullText = closeData.effectiveFullText,
+                        resolvedLifecycle = added.lifecycle_id,
+                        isPasswordEntry = added.is_password_entry,
+                        status = closeData.session.status
+                    )
                     recordFieldLifecycleCacheLocked(
                         key = closeData.sessionKey,
                         lifecycleId = added.lifecycle_id,
@@ -4668,14 +4786,16 @@ object InputHistoryRecordingEngine {
                 )
                 synchronized(engineLock) {
                     val resolvedLifecycle = resolveCanonicalLifecycleIdLocked(closeData.session.lifecycle_id)
-                    lastClosedSessionKey = closeData.sessionKey
-                    lastClosedSessionRowId = finalRowId
-                    lastClosedSessionTimestamp = closeData.session.end_timestamp
-                    lastClosedSessionFinalText = closeData.effectiveFullText
-                    lastClosedSessionLifecycleId = resolvedLifecycle
-                    if (!closeData.session.is_password_entry && closeData.session.status in setOf(STATUS_CLEARED_UNKNOWN, STATUS_SEND_FAILED_SUSPECTED, STATUS_DISCARDED, STATUS_SUBMITTED_QUERY)) {
-                        lastTerminalRowId = finalRowId
-                    }
+                    recordLastClosedSessionLocked(
+                        closeSequence = closeData.closeSequence,
+                        sessionKey = closeData.sessionKey,
+                        rowId = finalRowId,
+                        endTimestamp = closeData.session.end_timestamp,
+                        effectiveFullText = closeData.effectiveFullText,
+                        resolvedLifecycle = resolvedLifecycle,
+                        isPasswordEntry = closeData.session.is_password_entry,
+                        status = closeData.session.status
+                    )
                 }
             }
             CaptureDiagnostics.record(
@@ -4723,6 +4843,7 @@ object InputHistoryRecordingEngine {
 
     private fun resetSessionState() {
         synchronized(engineLock) {
+            activeSessionToken++
             cancelPendingEmpty()
             pendingSnapshotJob?.cancel()
             pendingSnapshotJob = null
@@ -4754,6 +4875,8 @@ object InputHistoryRecordingEngine {
             initialText = ""
             composingText = ""
             cursorPosition = 0
+            surroundingTextWindowOffset = 0
+            isSurroundingTextTruncated = false
             isSessionPaused = false
             sessionFieldKey = ""
             currentUserId = null
@@ -4883,15 +5006,20 @@ object InputHistoryRecordingEngine {
         lastAuditShadowText = ""
         lastAuditSessionKey = ""
         driftHistory.clear()
-        lastTerminalNormalizedText = null
-        lastTerminalRowId = null
-        lastTerminalTimestamp = 0L
-        currentLifecycleId = "legacy"
-        lastClosedSessionKey = ""
-        lastClosedSessionRowId = 0L
-        lastClosedSessionTimestamp = 0L
-        lastClosedSessionFinalText = ""
-        lastClosedSessionLifecycleId = ""
+        synchronized(engineLock) {
+            val resetSeq = closeSequenceCounter.incrementAndGet()
+            lastClosedSessionSequence = resetSeq
+            lastTerminalRowSequence = resetSeq
+            lastTerminalNormalizedText = null
+            lastTerminalRowId = null
+            lastTerminalTimestamp = 0L
+            currentLifecycleId = "legacy"
+            lastClosedSessionKey = ""
+            lastClosedSessionRowId = 0L
+            lastClosedSessionTimestamp = 0L
+            lastClosedSessionFinalText = ""
+            lastClosedSessionLifecycleId = ""
+        }
         mergedFromSessionId = 0L
         mergedPrefixText = ""
         currentFieldContext = null

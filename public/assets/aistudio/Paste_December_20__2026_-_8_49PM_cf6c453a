@@ -1,0 +1,1253 @@
+# MASTER ENGINEERING TASK — KEYBOARD-N COMPLETE RECORDING ENGINE REPAIR, HISTORY SYSTEM AUDIT & RELIABILITY VERIFICATION
+
+**Repository:** https://github.com/ni30x/Keyboard-n
+
+**Agent:** Google AI Studio — Helium
+
+**Role:** Senior Android Engineer, Kotlin Engineer, InputMethodService Specialist, Room Database Engineer, Software Reliability Engineer and Android QA Engineer.
+
+**Project:** Keyboard-n (Fossify Keyboard fork)
+
+**Primary objective:** Independently audit, diagnose, repair, and fully test the entire Input History Recording System in the latest committed version of Keyboard-n.
+
+---
+
+# IMPORTANT: UNDERSTAND THE PROJECT FIRST
+
+This repository has already undergone multiple rounds of reliability and security improvements.
+
+Previous work claims:
+
+- Serialized database operations.
+- Session-token protection for delayed jobs.
+- Improved session lifecycle handling.
+- Database failure recovery.
+- Persistent diagnostic logging.
+- Better deletion reconstruction.
+- Backup import collision protection.
+- PBKDF2 credential hashing.
+- Encrypted password vault improvements.
+- History UI and search improvements.
+- 261 passing unit/Robolectric tests across 34 suites.
+
+However, do not assume these claims prove the implementation is correct.
+
+I want you to independently verify the actual committed code.
+
+The previous review also identified several potential problems that need deeper investigation:
+
+1. Incorrect backspace handling at cursor position zero.
+2. Incorrect word deletion when no tracked characters exist before the cursor.
+3. Asynchronous database callbacks potentially modifying a newly rotated recording lifecycle.
+4. Possible reuse of a discarded session when the same field starts recording again.
+5. Possible incorrect cursor offsets in long existing text fields.
+6. Raw typed text potentially appearing in Debug Logcat through audit logging.
+7. Insufficient regression coverage for these scenarios.
+
+These are investigation leads, not permission to assume every diagnosis is correct. Confirm each against the current code before modifying anything.
+
+**Do not rewrite working code unnecessarily. Preserve existing functionality and fix the actual underlying defects.**
+
+## PHASE 0 — ESTABLISH THE ACTUAL SOURCE VERSION
+
+Start by verifying the repository.
+
+1. Open the latest committed `main` branch.
+2. Record the latest commit SHA.
+3. Check the remote URL and branch.
+4. Check whether the current workspace contains uncommitted changes.
+5. Compare the current files against the last committed version.
+6. Make sure you are not auditing an older version or stale cached files.
+7. Preserve all existing changes before modifying anything.
+
+Use the actual project source as the source of truth.
+
+Do not copy an old implementation over the current one.
+
+Create a safe working branch or backup before making repairs.
+
+If Git is unavailable in the environment, clearly state that limitation rather than pretending the current commit was verified.
+
+---
+
+# PHASE 1 — COMPLETE SOURCE CODE INSPECTION
+
+Inspect the complete recording and history architecture.
+
+Do not limit yourself to the main recording engine.
+
+## 1. Recording engine
+
+Primary file:
+
+`app/src/main/kotlin/org/fossify/keyboard/helpers/InputHistoryRecordingEngine.kt`
+
+Inspect every important function, including:
+
+- onStartInput()
+- onFinishInput()
+- onServiceDestroy()
+- onKeystroke()
+- onBackspace()
+- onWordDeleted()
+- onActionOrEnter()
+- onFieldOrSelectionUpdated()
+- onShadowDrift()
+- onUserDismissedKeyboard()
+- checkAndCommitVersion()
+- flushPendingVersion()
+- saveCheckpoint()
+- commitVersionRow()
+- commitSnapshotRow()
+- persistCanonicalSessionToDb()
+- enqueueDbTask()
+- triggerPendingEmptyCheck()
+- closeSession()
+- session recovery and initialization functions.
+
+Also inspect every private helper and callback called by these functions.
+
+Trace the state of:
+
+- workingBuffer
+- liveCharIndices
+- pendingDeletions
+- charCounter
+- cursorPosition
+- activeSessionToken
+- currentLifecycleId
+- currentSessionRowId
+- lastVersionText
+- lastCheckpointTimestamp
+- needsDeletionResync
+- pending database writes
+- pending debounce jobs
+- pending snapshot jobs
+- pending empty-field jobs
+
+Determine whether these variables have a consistent ownership and lifecycle.
+
+## 2. IME integration
+
+File:
+
+`app/src/main/kotlin/org/fossify/keyboard/services/SimpleKeyboardIME.kt`
+
+Inspect:
+
+- onStartInput()
+- onFinishInput()
+- onFinishInputView()
+- onDestroy()
+- onKey()
+- performEditorAction()
+- getImeOptionsActionId()
+- InputConnection interactions.
+- Cursor and selection updates.
+- Paste and replacement operations.
+- Surrounding text retrieval.
+- Service-destruction handling.
+- Recording initialization and shutdown.
+
+Determine whether recording events are delivered in the correct order relative to actual editor operations.
+
+The recording engine must not invent a deletion or insertion before verifying that the corresponding editor operation is valid.
+
+## 3. Database and persistence
+
+Inspect:
+
+- `app/src/main/kotlin/org/fossify/keyboard/databases/InputHistoryDatabase.kt`
+- `app/src/main/kotlin/org/fossify/keyboard/dao/InputHistoryDao.kt`
+- `app/src/main/kotlin/org/fossify/keyboard/dao/DeletionEventDao.kt`
+- `app/src/main/kotlin/org/fossify/keyboard/models/InputHistorySession.kt`
+- `app/src/main/kotlin/org/fossify/keyboard/models/DeletionEvent.kt`
+- `app/src/main/kotlin/org/fossify/keyboard/models/SessionWithDeletions.kt`
+
+Check Room entities, indexes, relationships, transactions, migrations, queries and foreign-key behavior.
+
+Verify that no component maintains a contradictory version of database state.
+
+## 4. Diagnostics and logging
+
+Inspect:
+
+- `CaptureDiagnostics.kt`
+- `AppLogManager.kt`
+- `IhDebug.kt`
+- `DebugLogActivity.kt`
+
+Check the complete path from diagnostic event creation through memory, file persistence, log formatting and retrieval after restart.
+
+## 5. History, context and attribution
+
+Inspect:
+
+- `DeletionSpanVerifier.kt`
+- `AttributionResolver.kt`
+- `InputContextExtractor.kt`
+- `InputContextModels.kt`
+- `InputContextDisplayHelper.kt`
+- `SessionDeletionUiHelper.kt`
+- `DeletionDisplayFormatter.kt`
+
+Determine whether historical reconstruction and contextual display are consistent with the stored database records.
+
+## 6. Backup, authentication and security
+
+Inspect:
+
+- `HistoryBackupManager.kt`
+- `HistoryBackupFile.kt`
+- `HistorySecurityManager.kt`
+- `EncryptedPasswordVault.kt`
+- `BiometricAuthController.kt`
+- `PasswordCaptureService.kt`
+
+Also inspect AndroidManifest.xml and all backup configuration XML files.
+
+## 7. History interface and settings
+
+Inspect:
+
+- `InputHistoryActivity.kt`
+- `TimeBlockedHistoryAdapter.kt`
+- `InputHistoryAdapter.kt`
+- `ManageExcludedAppsDialog.kt`
+- Relevant settings and configuration classes.
+- Related layout, menu, drawable and string resources.
+
+Identify unused classes, disconnected features and functions that are implemented but never called.
+
+---
+
+# PHASE 2 — FIX THE MOST IMPORTANT RECORDING ENGINE PROBLEMS
+
+These are the highest-priority areas.
+
+## ISSUE 1 — BACKSPACE AT CURSOR POSITION ZERO
+
+File:
+
+`InputHistoryRecordingEngine.kt`
+
+Function:
+
+`onBackspace()`
+
+Previously observed implementation pattern:
+
+When the cursor is greater than zero, the engine removes a character before the cursor. However, an alternative branch can remove the final tracked character when the cursor is at position zero.
+
+Investigate whether this fallback exists in the latest code.
+
+Test:
+
+Initial text:
+
+`ABCDE`
+
+Cursor:
+
+`|ABCDE`
+
+Action:
+
+Backspace.
+
+Expected:
+
+The editor content stays `ABCDE`.
+
+Expected history:
+
+No deletion event. No character counter decrement. No buffer mutation.
+
+Also test:
+
+- Cursor at beginning.
+- Cursor at end.
+- Cursor in the middle.
+- Empty field.
+- Active selection.
+- Cursor immediately after pasted text.
+- Cursor adjacent to Unicode characters and emoji.
+
+**Requirement:** Never create a deletion event unless an actual character deletion is valid.
+
+Do not merely remove the fallback without checking how the IME handles the corresponding editor operation.
+
+## ISSUE 2 — WORD DELETION WITH NO CHARACTERS BEFORE CURSOR
+
+File:
+
+`InputHistoryRecordingEngine.kt`
+
+Function:
+
+`onWordDeleted()`
+
+The previous audit identified a similar potential fallback when there are no tracked characters before the cursor.
+
+The previous `actualDeletedCount` correction is good, but verify that it covers every branch.
+
+Test:
+
+- Cursor at position zero.
+- No tracked live characters before the cursor.
+- Cursor inside the first word.
+- Word deletion after paste.
+- Word deletion after cursor movement.
+- Word deletion after selection replacement.
+- Deleting more characters than are available.
+- Unicode words.
+- Repeated word deletion.
+
+Verify that:
+
+`actualDeletedCount`
+
+represents the actual valid deletion count, not the requested count.
+
+Ensure these remain synchronized:
+
+- charCounter
+- liveCharIndices
+- cursorPosition
+- workingBuffer
+- pendingDeletions
+- persisted deletion events.
+
+No phantom deletion, negative character count or incorrect historical text reconstruction is acceptable.
+
+## ISSUE 3 — STALE DATABASE CALLBACKS AFTER SESSION ROTATION
+
+File:
+
+`InputHistoryRecordingEngine.kt`
+
+Functions to inspect:
+
+- onShadowDrift()
+- saveCheckpoint()
+- commitSnapshotRow()
+- commitVersionRow()
+- persistCanonicalSessionToDb()
+- enqueueDbTask()
+
+This is one of the most important architectural investigations.
+
+Previously observed design:
+
+`onShadowDrift()` can rotate `currentLifecycleId`.
+
+However, asynchronous database completion paths also use `activeSessionToken` to determine whether they should update in-memory recording state.
+
+Investigate whether lifecycle rotation always invalidates obsolete completion callbacks.
+
+Reproduce this scenario using a deterministic database-write interceptor:
+
+1. Start session A.
+2. Type synthetic text.
+3. Schedule a checkpoint for A.
+4. Pause the database completion using a test barrier.
+5. Trigger a lifecycle rotation.
+6. Start a new recording lifecycle B.
+7. Release the old database completion.
+8. Inspect all active session references and database rows.
+
+Expected:
+
+- A's pending database write remains associated with A.
+- B cannot inherit A's session row ID accidentally.
+- An old completion cannot overwrite B's state.
+- A's legitimate persisted data is not discarded.
+- A's dirty flags cannot contaminate B.
+- B remains fully functional.
+
+Do not simply cancel every old database operation. A legitimate committed write to the old session should still be allowed to finish.
+
+Use immutable operation context where appropriate:
+
+- operationId
+- captured lifecycleId
+- captured session token
+- captured database row ID
+- relevant generation or state version
+
+Ensure completion callbacks only mutate the active in-memory lifecycle when the captured identity still matches.
+
+Preserve correct persistence of old sessions.
+
+Add deterministic regression tests for success, failure and cancellation cases.
+
+## ISSUE 4 — CLEARING A DRAFT AND TYPING AGAIN
+
+File:
+
+`InputHistoryRecordingEngine.kt`
+
+Functions:
+
+- onBackspace()
+- closeSession()
+- onKeystroke()
+- onFinishInput()
+- persistCanonicalSessionToDb()
+
+Inspect whether clearing all text and starting another typing attempt in the same field creates the intended distinct history lifecycle.
+
+Test:
+
+1. Start a synthetic recording session.
+2. Type `ABCDE`.
+3. Delete all characters.
+4. Allow the engine to finalize or discard the empty draft according to its documented policy.
+5. Type `XYZ` in the same field.
+6. Finalize the new attempt.
+7. Read all resulting database records.
+
+Verify:
+
+- Correct status of the old session.
+- Correct lifecycle ID for the new attempt.
+- No accidental reuse of an obsolete row ID.
+- No unintended merging.
+- No duplicated entries.
+- Correct retry_of relationship, if applicable.
+- Correct version and deletion history.
+
+Respect the documented history policy.
+
+Do not arbitrarily change whether empty drafts are discarded or retained.
+
+## ISSUE 5 — LONG EXISTING TEXT AND CURSOR OFFSET MAPPING
+
+Files:
+
+- `SimpleKeyboardIME.kt`
+- `InputHistoryRecordingEngine.kt`
+- `InputContextExtractor.kt`
+
+Inspect how the keyboard reads existing text around the cursor.
+
+Previous implementation review identified bounded surrounding-text reads of approximately 2,000 characters.
+
+Investigate whether the engine consistently distinguishes:
+
+1. Absolute editor cursor position.
+2. Local shadow-buffer cursor position.
+3. Start offset of the retrieved surrounding-text window.
+4. The portion of existing text not included in that window.
+
+Test synthetic fields containing:
+
+- 100 characters.
+- 1,999 characters.
+- 2,000 characters.
+- 2,001 characters.
+- 4,000 characters.
+- 10,000 characters where practical.
+
+Place the cursor at:
+
+- Beginning.
+- End.
+- Middle.
+- Near the captured window boundary.
+- Just outside the captured window.
+
+Perform insertion, deletion and selection replacement at each position.
+
+Check for:
+
+- Incorrect character mapping.
+- Negative offsets.
+- Duplicate text.
+- Incorrect deletion indices.
+- Historical versions that differ from expected editor contents.
+- Broken cursor synchronization after a bounded snapshot.
+
+If a global-to-local offset translation is required, make the mapping explicit and test both directions.
+
+Also verify handling of null or incomplete surrounding-text responses.
+
+## ISSUE 6 — UNICODE, EMOJI AND UTF-16 POSITIONING
+
+Investigate whether the engine assumes each Kotlin String character is equivalent to one user-visible character.
+
+Android and Kotlin commonly represent String positions using UTF-16 code units, while user-perceived characters may contain multiple code units.
+
+Test:
+
+- Ordinary Latin letters.
+- Accented characters.
+- Devanagari characters.
+- Emoji.
+- Emoji with skin-tone modifiers.
+- Joined emoji sequences.
+- Combining marks.
+- Mixed scripts.
+
+Ensure deletion and cursor movement do not split surrogate pairs or corrupt historical records.
+
+Align the engine's indexing model with the actual editor deletion behavior. Document whether its counters represent UTF-16 units, code points or grapheme clusters.
+
+Do not introduce an expensive grapheme-processing dependency unless necessary.
+
+---
+
+# PHASE 3 — VERIFY SESSION LIFECYCLE AND FAST SWITCHING
+
+Files:
+
+- `InputHistoryRecordingEngine.kt`
+- `SimpleKeyboardIME.kt`
+- `InputHistoryDatabase.kt`
+- `CaptureDiagnostics.kt`
+
+The recording system must remain reliable when the user changes fields, dismisses the keyboard or switches applications.
+
+Use a dedicated test application with synthetic fields.
+
+Test:
+
+1. A → B.
+2. A → B → A.
+3. Rapid repeated A → B transitions.
+4. Switching within 100 ms.
+5. Switching within 300 ms.
+6. Switching within 500 ms.
+7. Switching while a version save is pending.
+8. Switching while a checkpoint is pending.
+9. Switching while a snapshot is pending.
+10. Switching during a temporary null InputConnection.
+11. Keyboard dismissal during a pending save.
+12. Keyboard reopening.
+13. Same application, different field.
+14. Same editor metadata with different field instances.
+15. Rotation and multi-window transitions.
+
+Investigate these variables:
+
+- APP_SWITCH_WINDOW_MS
+- activeSessionToken
+- currentLifecycleId
+- currentSessionRowId
+- pendingEmptyJob
+- pendingVersionDebounceJob
+- pendingSnapshotJob
+
+Do not assume that declaring a 300 ms app-switch constant means application switching is implemented correctly.
+
+Trace actual callers and consumers of that constant.
+
+Verify that:
+
+- Old sessions do not contaminate new sessions.
+- Pending jobs cannot modify the wrong lifecycle.
+- Session identity remains predictable.
+- Database completion is not confused with active session ownership.
+- All legitimate pending saves are preserved.
+
+Test both engine-level behavior and real Android IME lifecycle callbacks where an emulator is available.
+
+---
+
+# PHASE 4 — DATABASE AND PERSISTENCE HARDENING
+
+Files:
+
+- `InputHistoryDatabase.kt`
+- `InputHistoryDao.kt`
+- `DeletionEventDao.kt`
+- `InputHistoryRecordingEngine.kt`
+- `AppLogManager.kt`
+
+Independently verify all previous database improvements.
+
+## A. Database lifecycle
+
+Verify:
+
+- @Volatile database instance.
+- Thread-safe singleton initialization.
+- WAL configuration in the Room builder.
+- Proper close() behavior.
+- Reopening after destruction.
+- No duplicated database instances.
+- No file-handle leaks.
+
+## B. Serialized writes
+
+Verify that database operations are truly serialized.
+
+Check:
+
+- dbTaskLock.
+- serialDbExecutor or equivalent.
+- flushPendingDbWrites().
+- Coroutine cancellation.
+- Executor shutdown.
+- Pending operation ordering.
+
+Check whether locking is held across any blocking or re-entrant operation that could cause deadlocks.
+
+## C. Dirty-state correctness
+
+Test failures during:
+
+- Version commit.
+- Snapshot commit.
+- Checkpoint.
+- Deletion resynchronization.
+- Session finalization.
+- Duplicate grouping.
+
+Ensure fields such as:
+
+- needsDeletionResync
+- persistedDeletionsCount
+- lastVersionText
+- lastCheckpointTimestamp
+
+are only advanced when the corresponding persistent operation succeeds.
+
+A failed database write must never make unpersisted text appear committed.
+
+## D. Transaction safety
+
+Verify:
+
+- Canonical session creation.
+- Duplicate group assignment.
+- Deletion event persistence.
+- Session ID mapping.
+- Retry relationships.
+- Foreign keys.
+- Unique indexes.
+- Conflict strategies.
+
+Use transactions where multi-table consistency requires them.
+
+Do not blindly add transactions around unrelated operations.
+
+## E. Failure recovery
+
+Use deterministic injected failures.
+
+Test:
+
+- SQLiteException.
+- Failed inserts.
+- Failed updates.
+- Coroutine cancellation.
+- Retry after failure.
+- Executor shutdown with pending work.
+- Database reopen.
+- Application restart.
+
+Clearly distinguish:
+
+- Successfully persisted records.
+- Pending but uncommitted records.
+- Failed records.
+- Records restored from committed checkpoints.
+
+Never claim uncommitted text survives a hard process kill.
+
+---
+
+# PHASE 5 — FIX DIAGNOSTIC PRIVACY AND OBSERVABILITY
+
+Files:
+
+- `CaptureDiagnostics.kt`
+- `AppLogManager.kt`
+- `IhDebug.kt`
+- `DebugLogActivity.kt`
+- `InputHistoryRecordingEngine.kt`
+
+The diagnostic system should make failures understandable without exposing private typed content.
+
+A previous source review identified potential raw text exposure through:
+
+- recordAuditEvent()
+- onKeystroke()
+- onShadowDrift()
+- Debug Logcat formatting.
+
+Independently trace all diagnostic calls.
+
+Check whether any of the following can be logged:
+
+- Actual typed characters.
+- Full shadow text.
+- Text before or after the cursor.
+- Passwords.
+- PINs.
+- OTPs.
+- Clipboard content.
+- Raw exception messages containing user text.
+
+Implement privacy-safe event metadata.
+
+Allowed diagnostic information includes:
+
+- Sequence number.
+- Monotonic timestamp.
+- Session identifier.
+- Privacy-preserving field fingerprint.
+- Event category.
+- State transition.
+- Character count.
+- Cursor index, where safe.
+- Save operation ID.
+- Persistence result.
+- Exception category.
+- Finalization reason.
+- Pending changes indicator.
+- Decision reason.
+
+Do not log raw text.
+
+Test both DEBUG and RELEASE configurations.
+
+Perform a privacy-canary test using a unique synthetic string and verify it does not appear in:
+
+- CaptureDiagnostics JSONL.
+- AppLogManager file.
+- DebugLogActivity data.
+- Logcat output from the history subsystem.
+
+The actual opt-in history database is intentionally separate from diagnostic logs; do not break the legitimate history function while fixing diagnostic leakage.
+
+Verify that diagnostic storage remains bounded and that entries can be inspected after process restart.
+
+---
+
+# PHASE 6 — VERIFY IME ACTIONS AND INPUT OPERATIONS
+
+File:
+
+`SimpleKeyboardIME.kt`
+
+Recording engine:
+
+`InputHistoryRecordingEngine.kt`
+
+Test every relevant input action in a dedicated application:
+
+- Enter.
+- Send.
+- Done.
+- Next.
+- Previous.
+- Go.
+- Search.
+- Backspace.
+- Word deletion.
+- Paste.
+- Autocorrect.
+- Suggestion replacement.
+- Cursor movement.
+- Selection replacement.
+- Multiline insertion.
+
+Important action distinctions:
+
+- NEXT and PREVIOUS must not automatically be treated as message submission.
+- Submission classification must be based on the actual IME action.
+- Transient null InputConnection must not automatically classify a session as failed.
+- Keyboard dismissal should not automatically imply successful submission.
+- Repeated Enter must not create duplicate finalizations.
+- A submit action must not accidentally append an extra newline.
+
+Inspect:
+
+- isSubmitAction()
+- onActionOrEnter()
+- lastActionWasSubmit
+- lastActionTimestamp
+- lastKeystrokeTimestamp
+- currentInputEditorInfo
+- getImeOptionsActionId()
+
+Check the ordering between recording-engine calls and InputConnection operations.
+
+Verify actual editor outcomes, not just engine state.
+
+---
+
+# PHASE 7 — HISTORY UI AND DATA CONSISTENCY
+
+Files:
+
+- `InputHistoryActivity.kt`
+- `TimeBlockedHistoryAdapter.kt`
+- `InputHistoryAdapter.kt`
+- `SessionDeletionUiHelper.kt`
+- `DeletionDisplayFormatter.kt`
+- `InputContextDisplayHelper.kt`
+
+Audit the entire history experience.
+
+Test:
+
+- History list loading.
+- Correct chronological ordering.
+- Date grouping.
+- Time-block grouping.
+- Session detail.
+- Text versions.
+- Deletion history.
+- Strike-through rendering.
+- Search.
+- Debounced search.
+- Calendar navigation.
+- Filtering.
+- Duplicate entries.
+- Retry records.
+- Empty state.
+- Loading state.
+- Error state.
+- Long histories.
+- Database updates while history is open.
+- Deletion of individual sessions.
+- Clear-all behavior.
+- Revealed password cleanup.
+
+Ensure the adapter displays data from the actual database, not an outdated cached list.
+
+Investigate:
+
+- notifyDataSetChanged().
+- Package label caching.
+- View recycling.
+- Stale revealed-secret state.
+- Lifecycle of searchDebounceJob.
+- Unused legacy InputHistoryAdapter.kt.
+
+Do not remove a class merely because it looks unused. Search every call site, navigation route and dependency first.
+
+Check whether ManageExcludedAppsDialog.kt uses an unmanaged CoroutineScope. If so, replace it with lifecycle-aware execution only if the actual design requires it.
+
+Use DiffUtil or another appropriate update strategy only when it materially improves performance or correctness.
+
+---
+
+# PHASE 8 — BACKUP, RESTORE AND SECURITY
+
+Files:
+
+- `HistoryBackupManager.kt`
+- `HistoryBackupFile.kt`
+- `HistorySecurityManager.kt`
+- `EncryptedPasswordVault.kt`
+- `BiometricAuthController.kt`
+- `PasswordCaptureService.kt`
+- `InputHistoryActivity.kt`
+- `AndroidManifest.xml`
+- `backup_rules.xml`
+- `data_extraction_rules.xml`
+
+Independently verify the previous Helium security fixes.
+
+## A. Backup import/export
+
+Test:
+
+- Valid export.
+- Valid import.
+- Wrong password.
+- Empty password.
+- Invalid JSON.
+- Null containers.
+- Missing fields.
+- Unsupported KDF.
+- Iteration count below minimum.
+- Excessive iteration count.
+- Invalid salt length.
+- Invalid IV length.
+- Authentication-tag failure.
+- Tampered ciphertext.
+- Large backups.
+- Duplicate lifecycle IDs.
+- Session ID collisions.
+- Deletion-event ID collisions.
+- Retry relationships.
+
+Confirm that import cannot overwrite unrelated local sessions.
+
+Verify that every imported deletion event attaches to the correct newly inserted session ID.
+
+Verify transactional integrity.
+
+## B. Password security
+
+Verify:
+
+- Random per-user salt.
+- PBKDF2WithHmacSHA256.
+- Correct iteration policy.
+- Constant-time hash comparison.
+- Legacy credential migration.
+- Clearing temporary sensitive arrays.
+- Wrong-password behavior.
+
+## C. Encrypted password vault
+
+Verify:
+
+- Production Keystore behavior.
+- AES encryption configuration.
+- Authentication.
+- Biometric behavior.
+- Fail-closed behavior.
+- No plaintext in-memory production fallback.
+- Correct cleanup after logout or deletion.
+- Correct behavior after process recreation.
+
+## D. Activity lifecycle and authentication
+
+In InputHistoryActivity.kt verify:
+
+- Screen rotation.
+- Configuration-change handling.
+- Change PIN authentication.
+- Biometric authentication.
+- Export password cleanup.
+- Search job cancellation.
+- Delete action handling.
+- Clear-all transactions.
+
+## E. Backup exclusions
+
+Verify that diagnostics, sensitive history data and other protected files are not unintentionally transferred through Android backup.
+
+Check both legacy full-backup rules and modern device-transfer/cloud-backup rules.
+
+Do not assume that android:allowBackup="true" alone determines every protected file's backup behavior.
+
+Test actual configuration where possible.
+
+---
+
+# PHASE 9 — AUTOMATED REGRESSION TESTS
+
+Create or extend focused tests.
+
+Relevant existing test files include:
+
+- `RecordingReliabilityAuditTest.kt`
+- `BackupSecurityAndUiAuditTest.kt`
+- `FieldIdentityAndRecipientDetectionTest.kt`
+- `UnifiedHistorySettingsTest.kt`
+- `CalmDeletionDisplayTest.kt`
+- `SubPhase35Test.kt`
+
+Use the existing project testing conventions.
+
+Add tests for every confirmed defect.
+
+## Required recording test cases
+
+1. Backspace at cursor position zero.
+2. Backspace at cursor position one.
+3. Backspace in the middle.
+4. Backspace with selection.
+5. Word deletion with zero available characters.
+6. Word deletion when fewer characters exist than requested.
+7. Complete clear followed by new typing.
+8. Stale database callback after lifecycle rotation.
+9. Failed old callback after lifecycle rotation.
+10. Successful old callback after lifecycle rotation.
+11. Long-text cursor offset beyond 2,000 characters.
+12. Cursor at the bounded-window boundary.
+13. Emoji and surrogate-pair deletion.
+14. Paste and selection replacement.
+15. A → B → A rapid switching.
+16. Switching while checkpoint is pending.
+17. Keyboard dismissal during pending save.
+18. Temporary InputConnection failure.
+19. Application restart after committed checkpoint.
+20. Database exception and successful retry.
+21. Repeated IME submission.
+22. NEXT and PREVIOUS classification.
+23. Diagnostic privacy canary.
+24. Session-row identity after old asynchronous completion.
+25. Repeated empty-field transitions.
+
+Use fake clocks, deterministic schedulers, database interceptors and synchronization barriers where appropriate.
+
+Do not create timing-dependent tests that pass or fail randomly.
+
+Test the actual expected database contents, not merely whether a function returned successfully.
+
+## Test quality requirements
+
+- Verify each test has meaningful assertions.
+- Avoid tests that only instantiate a class.
+- Avoid over-mocking the behavior being tested.
+- Verify transactions by reading the database afterward.
+- Verify session identity by querying persisted lifecycle IDs.
+- Verify diagnostics by reading actual persisted output.
+- Verify failed operations do not change committed-state markers.
+
+---
+
+# PHASE 10 — PERFORMANCE AND RESOURCE AUDIT
+
+Audit the complete history subsystem for:
+
+- Main-thread database access.
+- Main-thread file I/O.
+- Excessive checkpoint frequency.
+- Unnecessary database queries.
+- Memory-retained historical text.
+- Unbounded collections.
+- Unbounded diagnostics.
+- Coroutine leaks.
+- Executor leaks.
+- Repeated PackageManager queries.
+- Adapter recreation.
+- Excessive full-list refreshes.
+- Large history loading.
+- Slow Room Flow collection.
+- Backup memory usage.
+- Unnecessary string copying.
+
+Investigate the following known areas:
+
+1. TimeBlockedHistoryAdapter.kt and notifyDataSetChanged().
+2. Package label resolution and cache behavior.
+3. InputHistoryActivity.kt search debounce.
+4. ManageExcludedAppsDialog.kt coroutine ownership.
+5. AppLogManager.kt asynchronous file writes.
+6. CaptureDiagnostics.kt JSONL loading and rotation.
+7. InputHistoryRecordingEngine.kt buffer growth and checkpoint behavior.
+
+Measure performance where the environment permits.
+
+Do not make arbitrary optimizations without identifying a measurable problem or correctness benefit.
+
+---
+
+# PHASE 11 — REAL ANDROID ENVIRONMENT TESTING
+
+If the environment has an Android emulator or connected device, verify the actual application.
+
+Run:
+
+1. Fresh installation.
+2. Existing installation upgrade.
+3. Enable history.
+4. Type synthetic text.
+5. Delete at different cursor positions.
+6. Use paste and autocorrect.
+7. Rapidly switch dedicated test apps.
+8. Dismiss and reopen keyboard.
+9. Rotate device.
+10. Open history screen.
+11. Search history.
+12. View historical deletions.
+13. Delete one history entry.
+14. Clear history.
+15. Export backup.
+16. Import backup.
+17. Disable recording.
+18. Restart the application.
+19. Verify persistence after restart.
+20. Verify no new history is saved after history has been disabled.
+
+Also investigate:
+
+- Android lifecycle ordering.
+- Binder InputConnection stalls.
+- Process termination.
+- Release/R8 build.
+- Hardware Keystore.
+- BiometricPrompt.
+- SAF document picker.
+- Multi-window behavior.
+
+If no emulator or physical device is available, mark those checks BLOCKED.
+
+Never pretend a Robolectric test verifies real Android system behavior.
+
+---
+
+# PHASE 12 — IMPLEMENTATION AND CHANGE CONTROL
+
+After inspection:
+
+1. Produce a diagnosis table.
+2. Identify confirmed bugs.
+3. Identify potential risks.
+4. Identify missing tests.
+5. Explain the underlying cause of each confirmed bug.
+6. Implement confirmed corrections.
+7. Add regression tests.
+8. Run the entire available test suite.
+9. Inspect the final Git diff.
+10. Review all modified files for regressions.
+
+For each fix, document:
+
+- Original behavior.
+- Root cause.
+- Why the old implementation failed.
+- Corrected behavior.
+- Affected files and functions.
+- Test added.
+- Actual test result.
+
+Do not:
+
+- Rewrite the entire recording system unnecessarily.
+- Remove working features.
+- Modify unrelated keyboard behavior.
+- Add unnecessary dependencies.
+- Change the Room schema without a demonstrated need.
+- Remove historical compatibility.
+- Hardcode package-specific recording rules.
+- Collect third-party applications' private conversations through AccessibilityService.
+
+The history system should remain transparent, explicitly enabled and local. Test recording behavior using text deliberately entered into a dedicated application controlled by the project. Keep password, PIN, OTP and other sensitive editor fields excluded.
+
+Do not commit or push changes without explicit authorization.
+
+---
+
+# PHASE 13 — FINAL VERIFICATION REPORT
+
+Produce a detailed final report.
+
+## A. Overall status
+
+Use:
+
+- PASS — verified through actual execution.
+- PARTIAL — implementation exists but coverage is incomplete.
+- FAIL — reproducible defect.
+- BLOCKED — unavailable in this environment.
+- NOT IMPLEMENTED — feature is absent.
+
+## B. Complete feature table
+
+| Feature | Source files | Functions inspected | Tests executed | Result | Remaining concerns |
+|---|---|---|---|---|---|
+
+Include every recording, persistence, deletion, history UI, backup and security feature.
+
+## C. Recording engine defect report
+
+For every defect:
+
+- Exact file.
+- Exact function.
+- Actual problematic code or logic.
+- Root cause.
+- Reproduction scenario.
+- Severity.
+- Fix applied.
+- Regression test.
+- Final result.
+
+## D. Lifecycle verification
+
+Explicitly report the result of:
+
+- Rapid application switching.
+- Same-field lifecycle rotation.
+- Pending database callback after rotation.
+- Clearing all text and typing again.
+- Keyboard dismissal and reopening.
+- Process restart and checkpoint recovery.
+
+## E. Test execution
+
+Report exact results:
+
+- Number of discovered tests.
+- Number of executed tests.
+- Number passed.
+- Number failed.
+- Number skipped.
+- Gradle build result.
+- Lint result.
+- Robolectric result.
+- Instrumentation result.
+- Emulator result.
+- Physical-device result.
+
+Include actual test output or generated report locations.
+
+## F. Modified files
+
+List all files modified and explain their changes.
+
+## G. Remaining problems
+
+List every unresolved issue, potential regression and device-level limitation.
+
+## H. Final engineering verdict
+
+Answer directly:
+
+1. Is basic typing history reliable?
+2. Is backspace and deletion reconstruction accurate?
+3. Are cursor positions handled correctly?
+4. Is each historical record associated with the correct lifecycle?
+5. Are database writes safe against asynchronous completion races?
+6. Does rapid switching preserve separate sessions?
+7. Does clearing and retyping behave correctly?
+8. Are history versions and deleted characters accurately reconstructed?
+9. Does history remain available after application restart?
+10. Are backup and restore safe?
+11. Does the UI display accurate database content?
+12. Are diagnostics free of sensitive typed text?
+13. Are there remaining performance issues?
+14. What still needs real-device verification?
+
+# FINAL INSTRUCTIONS
+
+I do not want a superficial code review.
+
+I want you to understand how the complete recording system works internally.
+
+Follow the data from the IME input event, through the recording engine, buffer changes, lifecycle management, asynchronous database writer, Room transactions, historical version storage, and finally the history viewer.
+
+Pay particular attention to the difference between:
+
+- The editor's actual text.
+- The engine's shadow text.
+- The engine's tracked character positions.
+- The pending deletion history.
+- The database's last committed snapshot.
+
+These must not silently diverge.
+
+A database that reliably stores incorrect text is not a reliable history system.
+
+A recording engine that successfully captures characters but associates them with the wrong lifecycle is not reliable either.
+
+**Your highest priorities are:**
+
+1. Correct character and deletion reconstruction.
+2. Correct cursor-position mapping.
+3. Strict recording-session isolation.
+4. Safe asynchronous persistence.
+5. Accurate historical versions.
+6. Crash recovery.
+7. Privacy-safe diagnostics.
+8. Complete regression coverage.
+9. Real-device verification.
+
+Inspect first, prove the root cause, fix second, and test afterward.
+
+Do not report success based on source-code appearance or the existence of tests.
+
+The application should only be declared fully verified when the corresponding behavior has actually been tested.
+
+**Work through the entire task, implement confirmed fixes, and provide the complete engineering report.**
