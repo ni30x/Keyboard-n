@@ -2835,6 +2835,45 @@ object InputHistoryRecordingEngine {
         }
     }
 
+    /**
+     * Unified cursor-aware insertion into workingBuffer.
+     * Inserts at cursorPosition (or appends when at end), shifts existing live and deletion indices,
+     * and keeps liveCharIndices sorted in O(N) without resorting the whole list.
+     */
+    private fun insertTextAtCursorLocked(buf: StringBuilder, text: String) {
+        val len = text.length
+        if (len == 0) return
+        if (cursorPosition >= buf.length) {
+            val start = buf.length
+            buf.append(text)
+            for (i in 0 until len) {
+                liveCharIndices.add(start + i)
+            }
+            charCounter += len
+            cursorPosition = buf.length
+        } else {
+            val insertAt = cursorPosition.coerceIn(0, buf.length)
+            buf.insert(insertAt, text)
+            var insertLiveIdx = liveCharIndices.size
+            for (i in 0 until liveCharIndices.size) {
+                if (liveCharIndices[i] >= insertAt) {
+                    if (insertLiveIdx == liveCharIndices.size) {
+                        insertLiveIdx = i
+                    }
+                    liveCharIndices[i] += len
+                }
+            }
+            shiftDeletionsForInsertLocked(insertAt, len)
+            val newIndices = ArrayList<Int>(len)
+            for (i in 0 until len) {
+                newIndices.add(insertAt + i)
+            }
+            liveCharIndices.addAll(insertLiveIdx, newIndices)
+            charCounter += len
+            cursorPosition = insertAt + len
+        }
+    }
+
     fun cancelPendingEmpty() {
         pendingEmptyJob?.cancel()
         pendingEmptyJob = null
@@ -2857,31 +2896,7 @@ object InputHistoryRecordingEngine {
             lastActionWasSubmit = false
 
             val buf = workingBuffer ?: return
-            if (cursorPosition >= buf.length) {
-                for (ch in text) {
-                    val pos = buf.length
-                    buf.append(ch)
-                    liveCharIndices.add(pos)
-                    charCounter++
-                    cursorPosition++
-                }
-            } else {
-                // Insertion at cursor in middle of text (3.3.b / Step 0.e)
-                val insertAt = cursorPosition.coerceIn(0, buf.length)
-                buf.insert(insertAt, text)
-                for (i in 0 until liveCharIndices.size) {
-                    if (liveCharIndices[i] >= insertAt) {
-                        liveCharIndices[i] += text.length
-                    }
-                }
-                shiftDeletionsForInsertLocked(insertAt, text.length)
-                for (i in 0 until text.length) {
-                    liveCharIndices.add(insertAt + i)
-                }
-                liveCharIndices.sort()
-                charCounter += text.length
-                cursorPosition = insertAt + text.length
-            }
+            insertTextAtCursorLocked(buf, text)
             isSequentialDeletion = false
             sawSelectionDelete = false
 
@@ -3106,7 +3121,7 @@ object InputHistoryRecordingEngine {
                 cancelPendingEmpty()
                 val diff = currentLength - charCounter
                 val inserted = textBefore?.takeLast(diff)?.toString() ?: ""
-                if (inserted.isNotEmpty()) {
+                if (inserted.length == diff && inserted.isNotEmpty()) {
                     onExternalInsert(context, inserted)
                 }
             } else if (currentLength > 0) {
@@ -3369,13 +3384,7 @@ object InputHistoryRecordingEngine {
             cancelPendingEmpty()
 
             val buf = workingBuffer ?: StringBuilder().also { workingBuffer = it }
-            val insertStart = buf.length
-            buf.append(text)
-            for (i in 0 until text.length) {
-                liveCharIndices.add(insertStart + i)
-            }
-            charCounter += text.length
-            cursorPosition = buf.length
+            insertTextAtCursorLocked(buf, text)
             lastKeystrokeTimestamp = System.currentTimeMillis()
             sawSelectionDelete = false
 

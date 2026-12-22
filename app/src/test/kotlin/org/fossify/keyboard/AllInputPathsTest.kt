@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import org.fossify.keyboard.helpers.AttributionResolver
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
 import org.fossify.keyboard.helpers.RecordingEngineTestSpy
@@ -18,8 +19,13 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config as RobolectricConfig
 import java.lang.reflect.Proxy
 
+@RunWith(RobolectricTestRunner::class)
+@RobolectricConfig(sdk = [33])
 class AllInputPathsTest {
 
     private class MockContext : ContextWrapper(null) {
@@ -113,12 +119,58 @@ class AllInputPathsTest {
         InputHistoryRecordingEngine.testSpy = spy
 
         ime = SimpleKeyboardIME()
+        try {
+            val attach = ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
+            attach.isAccessible = true
+            attach.invoke(ime, context)
+        } catch (_: Throwable) {
+        }
+
+        val icBuffer = StringBuilder()
+        val acceptingIc = Proxy.newProxyInstance(
+            InputConnection::class.java.classLoader,
+            arrayOf(InputConnection::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "commitText" -> {
+                    val committed = args?.getOrNull(0)?.toString().orEmpty()
+                    icBuffer.append(committed)
+                    true
+                }
+                "deleteSurroundingText", "finishComposingText", "beginBatchEdit", "endBatchEdit" -> true
+                "getTextBeforeCursor" -> icBuffer.toString()
+                "getTextAfterCursor" -> ""
+                else -> when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    else -> null
+                }
+            }
+        } as InputConnection
 
         val attribute = EditorInfo().apply {
             packageName = "com.whatsapp"
             inputType = InputType.TYPE_CLASS_TEXT
             fieldId = 1234
         }
+
+        val imsClass = android.inputmethodservice.InputMethodService::class.java
+        for (fieldName in listOf("mInputConnection", "mStartedInputConnection")) {
+            try {
+                val f = imsClass.getDeclaredField(fieldName)
+                f.isAccessible = true
+                f.set(ime, acceptingIc)
+            } catch (_: NoSuchFieldException) {
+            }
+        }
+        try {
+            val f = imsClass.getDeclaredField("mInputEditorInfo")
+            f.isAccessible = true
+            f.set(ime, attribute)
+        } catch (_: NoSuchFieldException) {
+        }
+
         InputHistoryRecordingEngine.onStartInput(context, attribute, "")
     }
 

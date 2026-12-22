@@ -11,7 +11,9 @@ import org.fossify.keyboard.databases.InputHistoryDatabase
 import org.fossify.keyboard.helpers.AppLogManager
 import org.fossify.keyboard.helpers.CaptureDiagnostics
 import org.fossify.keyboard.helpers.Config
+import org.fossify.keyboard.helpers.DeletionSpanVerifier
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
+import org.fossify.keyboard.models.DeletionEvent
 import org.fossify.keyboard.models.InputHistorySession
 import org.fossify.keyboard.services.SimpleKeyboardIME
 import org.junit.After
@@ -709,5 +711,184 @@ class RecordingEngineRepairTest {
                 assertFalse("Forbidden raw text interpolation ($forbidden) found in: $line", line.contains(forbidden))
             }
         }
+    }
+
+    @Test
+    fun externalInsertAtCursor_insertsAtCursorAndShiftsDeletionsAccurately() {
+        val closedDeletions = mutableListOf<InputHistoryRecordingEngine.PendingDeletion>()
+        var closedText = ""
+        InputHistoryRecordingEngine.onSessionClosedForTest = { s, dels ->
+            closedText = s.final_text
+            closedDeletions.addAll(dels)
+        }
+
+        val ed = editor(fieldId = 140)
+        InputHistoryRecordingEngine.onStartInput(context, ed)
+        InputHistoryRecordingEngine.onKeystroke("Hello world", context)
+
+        // Move cursor to "Hello |world" (index 6) and paste "beautiful "
+        InputHistoryRecordingEngine.onCursorMoved(6)
+        InputHistoryRecordingEngine.onExternalInsert(context, "beautiful ")
+
+        assertEquals("Hello beautiful world", InputHistoryRecordingEngine.getLiveShadowText())
+        assertEquals(16, InputHistoryRecordingEngine.cursorPosition)
+
+        // Delete 'd' at the end, then insert "very " before "beautiful" to verify deletion index shifting
+        InputHistoryRecordingEngine.onCursorMoved(21)
+        InputHistoryRecordingEngine.onBackspace(context)
+        assertEquals("Hello beautiful worl", InputHistoryRecordingEngine.getLiveShadowText())
+
+        InputHistoryRecordingEngine.onCursorMoved(6)
+        InputHistoryRecordingEngine.onExternalInsert(context, "very ")
+        assertEquals("Hello very beautiful worl", InputHistoryRecordingEngine.getLiveShadowText())
+
+        InputHistoryRecordingEngine.closeSessionForTest(context, InputHistoryRecordingEngine.STATUS_SENT)
+        val events = closedDeletions.mapIndexed { idx, d ->
+            DeletionEvent(
+                id = (idx + 1).toLong(),
+                session_id = 1L,
+                char_or_word = d.char_or_word,
+                position = d.position,
+                deleted_at = d.deleted_at
+            )
+        }
+        val verified = DeletionSpanVerifier.verify(closedText, events)
+        assertEquals(1, verified.verifiedCount)
+        assertEquals(0, verified.skippedCount)
+        assertEquals("d", verified.verifiedSpans[0].event.char_or_word)
+    }
+
+    @Test
+    fun inputConnectionFailures_preventPhantomRecordingAndHandleSelectionReplace() {
+        val ime = SimpleKeyboardIME()
+        val attachMethod = android.content.ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
+        attachMethod.isAccessible = true
+        attachMethod.invoke(ime, context)
+
+        fun setFakeIc(ic: InputConnection?) {
+            val imsClass = android.inputmethodservice.InputMethodService::class.java
+            for (fieldName in listOf("mInputConnection", "mStartedInputConnection")) {
+                try {
+                    val f = imsClass.getDeclaredField(fieldName)
+                    f.isAccessible = true
+                    f.set(ime, ic)
+                } catch (_: NoSuchFieldException) {
+                }
+            }
+        }
+
+        val ed = editor(pkg = TEST_APP_A, fieldId = 141)
+        try {
+            val f = android.inputmethodservice.InputMethodService::class.java.getDeclaredField("mInputEditorInfo")
+            f.isAccessible = true
+            f.set(ime, ed)
+        } catch (_: NoSuchFieldException) {
+        }
+
+        fun setTestSelection(start: Int, end: Int) {
+            val ss = SimpleKeyboardIME::class.java.getDeclaredField("selectionStart").apply { isAccessible = true }
+            val se = SimpleKeyboardIME::class.java.getDeclaredField("selectionEnd").apply { isAccessible = true }
+            ss.setInt(ime, start)
+            se.setInt(ime, end)
+        }
+
+        InputHistoryRecordingEngine.onStartInput(context, ed)
+        InputHistoryRecordingEngine.onKeystroke("Hello world", context)
+
+        // 1. Null InputConnection -> no phantom recording
+        setFakeIc(null)
+        ime.onText("PHANTOM_TEXT")
+        ime.onExternalInsert("PHANTOM_PASTE")
+        assertEquals("Hello world", InputHistoryRecordingEngine.getLiveShadowText())
+
+        // 2. InputConnection returning false -> no phantom recording
+        setFakeIc(Proxy.newProxyInstance(
+            InputConnection::class.java.classLoader,
+            arrayOf(InputConnection::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "commitText", "deleteSurroundingText" -> false
+                "getTextBeforeCursor" -> "Hello world"
+                "getTextAfterCursor" -> ""
+                else -> when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    else -> null
+                }
+            }
+        } as InputConnection)
+        ime.onText("REJECTED_TEXT")
+        ime.onExternalInsert("REJECTED_PASTE")
+        assertEquals("Hello world", InputHistoryRecordingEngine.getLiveShadowText())
+
+        // 3. InputConnection returning true with active selection ("world" selected, 5 chars) -> replaces selection
+        setTestSelection(6, 11)
+        InputHistoryRecordingEngine.onCursorMoved(11)
+        setFakeIc(Proxy.newProxyInstance(
+            InputConnection::class.java.classLoader,
+            arrayOf(InputConnection::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getSelectedText" -> "world"
+                "commitText", "deleteSurroundingText" -> true
+                "getTextBeforeCursor" -> "Hello friend"
+                "getTextAfterCursor" -> ""
+                else -> when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    else -> null
+                }
+            }
+        } as InputConnection)
+        ime.onExternalInsert("friend")
+        assertEquals("Hello friend", InputHistoryRecordingEngine.getLiveShadowText())
+    }
+
+    @Test
+    fun onFieldOrSelectionUpdated_partialTruncatedBeforeSlice_doesNotInsertGarbage() {
+        val ed = editor(fieldId = 142)
+        InputHistoryRecordingEngine.onStartInput(context, ed)
+        InputHistoryRecordingEngine.onKeystroke("0123456789", context) // 10 chars
+
+        // Simulate cursor near start: textBefore="01" (len 2), textAfter="23456789..." (len 20) -> diff = 12 > textBefore.len (2)
+        val ic = Proxy.newProxyInstance(
+            InputConnection::class.java.classLoader,
+            arrayOf(InputConnection::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getTextBeforeCursor" -> "01"
+                "getTextAfterCursor" -> "23456789EXTRA_CHARS!"
+                else -> null
+            }
+        } as InputConnection
+
+        InputHistoryRecordingEngine.onFieldOrSelectionUpdated(context, ic)
+        assertEquals("0123456789", InputHistoryRecordingEngine.getLiveShadowText())
+    }
+
+    @Test
+    fun syntheticPerformance_appendMiddleInsertAndDelete_measured() {
+        val ed = editor(fieldId = 143)
+        InputHistoryRecordingEngine.onStartInput(context, ed)
+
+        val t0 = System.nanoTime()
+        repeat(1000) { InputHistoryRecordingEngine.onKeystroke('a', context = null) }
+        val appendMs = (System.nanoTime() - t0) / 1_000_000.0
+
+        val t1 = System.nanoTime()
+        repeat(500) { idx ->
+            InputHistoryRecordingEngine.onCursorMoved(500 + (idx % 2))
+            InputHistoryRecordingEngine.onKeystroke("b", context = null)
+        }
+        val middleInsertMs = (System.nanoTime() - t1) / 1_000_000.0
+
+        val t2 = System.nanoTime()
+        repeat(200) { InputHistoryRecordingEngine.onBackspace(context) }
+        val deleteMs = (System.nanoTime() - t2) / 1_000_000.0
+
+        println("PERF_MEASURE append1000=${"%.2f".format(appendMs)}ms middleInsert500=${"%.2f".format(middleInsertMs)}ms delete200=${"%.2f".format(deleteMs)}ms")
+        assertEquals(1300, InputHistoryRecordingEngine.charCounter)
     }
 }

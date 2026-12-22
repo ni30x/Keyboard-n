@@ -642,18 +642,22 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 if (autocorrect != null && System.currentTimeMillis() - autocorrect.timestamp <= 2500L) {
                     lastAutocorrect = null
                     val toDelete = autocorrect.correctedWord.length + 1
+                    var deletedOk = false
+                    var committedOk = false
                     inputConnection.beginBatchEdit()
                     try {
-                        inputConnection.deleteSurroundingText(toDelete, 0)
-                        inputConnection.commitText(autocorrect.typedWord, 1)
+                        deletedOk = inputConnection.deleteSurroundingText(toDelete, 0)
+                        committedOk = inputConnection.commitText(autocorrect.typedWord, 1)
                     } finally {
                         inputConnection.endBatchEdit()
                     }
-                    recordImeEditOrSuppressed(
-                        ic = inputConnection,
-                        edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(toDelete, autocorrect.typedWord, System.currentTimeMillis())
-                    ) {
-                        InputHistoryRecordingEngine.onReplaceBeforeCursor(this, toDelete, autocorrect.typedWord)
+                    if (deletedOk && committedOk) {
+                        recordImeEditOrSuppressed(
+                            ic = inputConnection,
+                            edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(toDelete, autocorrect.typedWord, System.currentTimeMillis())
+                        ) {
+                            InputHistoryRecordingEngine.onReplaceBeforeCursor(this, toDelete, autocorrect.typedWord)
+                        }
                     }
                     SuggestionEngine.recordRejection(autocorrect.typedWord, autocorrect.correctedWord)
                     composingWord.clear()
@@ -676,33 +680,37 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     }
                     val count = getCountToDelete(inputConnection)
                     if (count > 0) {
-                        // Allowed repair 3: Wire onWordDeleted for multi-character deletion (e.g. compound emoji/grapheme)
-                        val deleteEdit = if (count > 1) {
-                            InputHistoryRecordingEngine.PendingImeEdit.WordDelete(count, System.currentTimeMillis())
-                        } else {
-                            InputHistoryRecordingEngine.PendingImeEdit.Backspace(System.currentTimeMillis())
-                        }
-                        recordImeEditOrSuppressed(ic = inputConnection, edit = deleteEdit) {
-                            if (count > 1) {
-                                InputHistoryRecordingEngine.onWordDeleted(this, count)
+                        val deleted = inputConnection.deleteSurroundingText(count, 0)
+                        if (deleted) {
+                            // Allowed repair 3: Wire onWordDeleted for multi-character deletion (e.g. compound emoji/grapheme)
+                            val deleteEdit = if (count > 1) {
+                                InputHistoryRecordingEngine.PendingImeEdit.WordDelete(count, System.currentTimeMillis())
                             } else {
-                                InputHistoryRecordingEngine.onBackspace(this)
+                                InputHistoryRecordingEngine.PendingImeEdit.Backspace(System.currentTimeMillis())
+                            }
+                            recordImeEditOrSuppressed(ic = inputConnection, edit = deleteEdit) {
+                                if (count > 1) {
+                                    InputHistoryRecordingEngine.onWordDeleted(this, count)
+                                } else {
+                                    InputHistoryRecordingEngine.onBackspace(this)
+                                }
                             }
                         }
-                        inputConnection.deleteSurroundingText(count, 0)
                     }
                 } else {
                     IhDebug.logBypass("selected_text_delete", selectedText!!.length)
-                    recordImeEditOrSuppressed(
-                        ic = inputConnection,
-                        edit = InputHistoryRecordingEngine.PendingImeEdit.SelectionReplace(selectedText.length, "", System.currentTimeMillis())
-                    ) {
-                        InputHistoryRecordingEngine.onSelectionDeleted(this, selectedText.length)
+                    val committed = inputConnection.commitText("", 1)
+                    if (committed) {
+                        recordImeEditOrSuppressed(
+                            ic = inputConnection,
+                            edit = InputHistoryRecordingEngine.PendingImeEdit.SelectionReplace(selectedText.length, "", System.currentTimeMillis())
+                        ) {
+                            InputHistoryRecordingEngine.onSelectionDeleted(this, selectedText.length)
+                        }
+                        val collapsed = minOf(selectionStart, selectionEnd)
+                        selectionStart = collapsed
+                        selectionEnd = collapsed
                     }
-                    inputConnection.commitText("", 1)
-                    val collapsed = minOf(selectionStart, selectionEnd)
-                    selectionStart = collapsed
-                    selectionEnd = collapsed
                 }
 
                 if (composingWord.isNotEmpty()) {
@@ -886,14 +894,16 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     if (composingWord.isNotEmpty()) {
                         handleSpaceAutoCorrection(inputConnection)
                     } else {
-                        recordImeEditOrSuppressed(
-                            ic = inputConnection,
-                            edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
-                        ) {
-                            InputHistoryRecordingEngine.onKeystroke(' ')
+                        val committed = inputConnection.commitText(codeChar.toString(), 1)
+                        if (committed) {
+                            recordImeEditOrSuppressed(
+                                ic = inputConnection,
+                                edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
+                            ) {
+                                InputHistoryRecordingEngine.onKeystroke(' ')
+                            }
                         }
                         lastAutocorrect = null
-                        inputConnection.commitText(codeChar.toString(), 1)
                         val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
                         val lastWord = textBefore?.split("\\s+".toRegex())?.lastOrNull() ?: ""
                         if (lastWord.isNotEmpty()) {
@@ -925,18 +935,22 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                             if (baseContext.config.doubleSpacePeriod) {
                                 val textBefore = inputConnection.getTextBeforeCursor(2, 0)?.toString()
                                 if (textBefore == "  ") {
+                                    var deletedOk = false
+                                    var committedOk = false
                                     inputConnection.beginBatchEdit()
                                     try {
-                                        inputConnection.deleteSurroundingText(2, 0)
-                                        inputConnection.commitText(". ", 1)
+                                        deletedOk = inputConnection.deleteSurroundingText(2, 0)
+                                        committedOk = inputConnection.commitText(". ", 1)
                                     } finally {
                                         inputConnection.endBatchEdit()
                                     }
-                                    recordImeEditOrSuppressed(
-                                        ic = inputConnection,
-                                        edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(1, ". ", System.currentTimeMillis())
-                                    ) {
-                                        InputHistoryRecordingEngine.onReplaceBeforeCursor(this, 1, ". ")
+                                    if (deletedOk && committedOk) {
+                                        recordImeEditOrSuppressed(
+                                            ic = inputConnection,
+                                            edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(1, ". ", System.currentTimeMillis())
+                                        ) {
+                                            InputHistoryRecordingEngine.onReplaceBeforeCursor(this, 1, ". ")
+                                        }
                                     }
                                     lastCommittedWord = ""
                                     hideSuggestions()
@@ -948,13 +962,15 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                                 }
                             }
 
-                            recordImeEditOrSuppressed(
-                                ic = inputConnection,
-                                edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
-                            ) {
-                                InputHistoryRecordingEngine.onKeystroke(' ')
+                            val committed = inputConnection.commitText(codeChar.toString(), 1)
+                            if (committed) {
+                                recordImeEditOrSuppressed(
+                                    ic = inputConnection,
+                                    edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
+                                ) {
+                                    InputHistoryRecordingEngine.onKeystroke(' ')
+                                }
                             }
-                            inputConnection.commitText(codeChar.toString(), 1)
                             val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
                             val lastWord = textBefore?.split("\\s+".toRegex())?.lastOrNull() ?: ""
                             if (lastWord.isNotEmpty()) {
@@ -1038,26 +1054,30 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     val hasSelection = selectionStart != selectionEnd
                     val selected = if (hasSelection) inputConnection.getSelectedText(0) else null
                     if (!TextUtils.isEmpty(selected)) {
-                        inputConnection.commitText(codeChar.toString(), 1)
-                        recordImeEditOrSuppressed(
-                            ic = inputConnection,
-                            edit = InputHistoryRecordingEngine.PendingImeEdit.SelectionReplace(selected!!.length, codeChar.toString(), System.currentTimeMillis())
-                        ) {
-                            InputHistoryRecordingEngine.onSelectionReplaced(this, selected.length, codeChar.toString())
+                        val committed = inputConnection.commitText(codeChar.toString(), 1)
+                        if (committed) {
+                            recordImeEditOrSuppressed(
+                                ic = inputConnection,
+                                edit = InputHistoryRecordingEngine.PendingImeEdit.SelectionReplace(selected!!.length, codeChar.toString(), System.currentTimeMillis())
+                            ) {
+                                InputHistoryRecordingEngine.onSelectionReplaced(this, selected.length, codeChar.toString())
+                            }
+                            val collapsed = minOf(selectionStart, selectionEnd) + 1
+                            selectionStart = collapsed
+                            selectionEnd = collapsed
                         }
-                        val collapsed = minOf(selectionStart, selectionEnd) + 1
-                        selectionStart = collapsed
-                        selectionEnd = collapsed
                     } else {
                         if (hasSelection) {
                             selectionEnd = selectionStart
                         }
-                        inputConnection.commitText(codeChar.toString(), 1)
-                        recordImeEditOrSuppressed(
-                            ic = inputConnection,
-                            edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(codeChar.toString(), System.currentTimeMillis())
-                        ) {
-                            InputHistoryRecordingEngine.onKeystroke(codeChar)
+                        val committed = inputConnection.commitText(codeChar.toString(), 1)
+                        if (committed) {
+                            recordImeEditOrSuppressed(
+                                ic = inputConnection,
+                                edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(codeChar.toString(), System.currentTimeMillis())
+                            ) {
+                                InputHistoryRecordingEngine.onKeystroke(codeChar)
+                            }
                         }
                     }
                     lastLocalCommitCode = codeChar.code
@@ -1119,31 +1139,49 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     }
 
     override fun onText(text: String) {
-        val ic = currentInputConnection
-        recordImeEditOrSuppressed(
-            ic = ic,
-            edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(text, System.currentTimeMillis())
-        ) {
-            InputHistoryRecordingEngine.onKeystroke(text)
+        val ic = currentInputConnection ?: return
+        val committed = ic.commitText(text, 1)
+        if (committed) {
+            recordImeEditOrSuppressed(
+                ic = ic,
+                edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(text, System.currentTimeMillis())
+            ) {
+                InputHistoryRecordingEngine.onKeystroke(text)
+            }
+            lastLocalCommitCode = 0
+            lastLocalCommitTimeMs = SystemClock.uptimeMillis()
         }
-        ic?.commitText(text, 1)
-        lastLocalCommitCode = 0
-        lastLocalCommitTimeMs = SystemClock.uptimeMillis()
         scheduleShadowDriftCheck()
     }
 
     fun onExternalInsert(text: String) {
         if (text.isEmpty()) return
-        val ic = currentInputConnection
-        recordImeEditOrSuppressed(
-            ic = ic,
-            edit = InputHistoryRecordingEngine.PendingImeEdit.ExternalInsert(text, System.currentTimeMillis())
-        ) {
-            InputHistoryRecordingEngine.onExternalInsert(this, text)
+        val ic = currentInputConnection ?: return
+        val hasSelection = selectionStart != selectionEnd
+        val selected = if (hasSelection) ic.getSelectedText(0) else null
+        val committed = ic.commitText(text, 1)
+        if (committed) {
+            if (!TextUtils.isEmpty(selected)) {
+                recordImeEditOrSuppressed(
+                    ic = ic,
+                    edit = InputHistoryRecordingEngine.PendingImeEdit.SelectionReplace(selected!!.length, text, System.currentTimeMillis())
+                ) {
+                    InputHistoryRecordingEngine.onSelectionReplaced(this, selected.length, text)
+                }
+                val collapsed = minOf(selectionStart, selectionEnd) + text.length
+                selectionStart = collapsed
+                selectionEnd = collapsed
+            } else {
+                recordImeEditOrSuppressed(
+                    ic = ic,
+                    edit = InputHistoryRecordingEngine.PendingImeEdit.ExternalInsert(text, System.currentTimeMillis())
+                ) {
+                    InputHistoryRecordingEngine.onExternalInsert(this, text)
+                }
+            }
+            lastLocalCommitCode = 0
+            lastLocalCommitTimeMs = SystemClock.uptimeMillis()
         }
-        ic?.commitText(text, 1)
-        lastLocalCommitCode = 0
-        lastLocalCommitTimeMs = SystemClock.uptimeMillis()
         flushShadowDriftCheck()
     }
 
@@ -1471,20 +1509,24 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
         val inputConnection = currentInputConnection ?: return
         val lengthToDelete = composingWord.length
+        var deletedOk = lengthToDelete == 0
+        var committedOk = false
         inputConnection.beginBatchEdit()
         try {
             if (lengthToDelete > 0) {
-                inputConnection.deleteSurroundingText(lengthToDelete, 0)
+                deletedOk = inputConnection.deleteSurroundingText(lengthToDelete, 0)
             }
-            inputConnection.commitText("$word ", 1)
+            committedOk = inputConnection.commitText("$word ", 1)
         } finally {
             inputConnection.endBatchEdit()
         }
-        recordImeEditOrSuppressed(
-            ic = inputConnection,
-            edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(lengthToDelete, "$word ", System.currentTimeMillis())
-        ) {
-            InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$word ")
+        if (deletedOk && committedOk) {
+            recordImeEditOrSuppressed(
+                ic = inputConnection,
+                edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(lengthToDelete, "$word ", System.currentTimeMillis())
+            ) {
+                InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$word ")
+            }
         }
         SuggestionEngine.learnWord(this, word)
         SuggestionEngine.recordWordTransition(lastCommittedWord, word)
@@ -1526,30 +1568,36 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 Log.d("IME_DEBUG", "Applying autocorrect: wordLen=${word.length} correctionLen=${correction.length}")
                 lastAutocorrect = AutocorrectRecord(word, correction, System.currentTimeMillis())
                 val lengthToDelete = word.length
+                var deletedOk = false
+                var committedOk = false
                 inputConnection.beginBatchEdit()
                 try {
-                    inputConnection.deleteSurroundingText(lengthToDelete, 0)
-                    inputConnection.commitText("$correction ", 1)
+                    deletedOk = inputConnection.deleteSurroundingText(lengthToDelete, 0)
+                    committedOk = inputConnection.commitText("$correction ", 1)
                 } finally {
                     inputConnection.endBatchEdit()
                 }
-                recordImeEditOrSuppressed(
-                    ic = inputConnection,
-                    edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(lengthToDelete, "$correction ", System.currentTimeMillis())
-                ) {
-                    InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$correction ")
+                if (deletedOk && committedOk) {
+                    recordImeEditOrSuppressed(
+                        ic = inputConnection,
+                        edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(lengthToDelete, "$correction ", System.currentTimeMillis())
+                    ) {
+                        InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$correction ")
+                    }
                 }
                 SuggestionEngine.learnWord(this, correction)
                 correction
             } else {
                 Log.d("IME_DEBUG", "No autocorrect applied: wordLen=${word.length}")
                 lastAutocorrect = null
-                inputConnection.commitText(" ", 1)
-                recordImeEditOrSuppressed(
-                    ic = inputConnection,
-                    edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
-                ) {
-                    InputHistoryRecordingEngine.onKeystroke(' ')
+                val committed = inputConnection.commitText(" ", 1)
+                if (committed) {
+                    recordImeEditOrSuppressed(
+                        ic = inputConnection,
+                        edit = InputHistoryRecordingEngine.PendingImeEdit.Insert(" ", System.currentTimeMillis())
+                    ) {
+                        InputHistoryRecordingEngine.onKeystroke(' ')
+                    }
                 }
                 SuggestionEngine.learnWord(this, word)
                 word
