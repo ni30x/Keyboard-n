@@ -381,7 +381,12 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
         InputHistoryRecordingEngine.currentInputBinding = currentInputBinding
         val pkg = attribute?.packageName ?: ""
-        activeInputPackage = pkg.trim().ifEmpty { null }
+        val nextPkg = pkg.trim().ifEmpty { null }
+        val prevPkg = activeInputPackage
+        if (prevPkg != null && nextPkg != null && prevPkg != nextPkg) {
+            InputHistoryRecordingEngine.flushPendingImeRecovery(this, actualFieldText = null)
+        }
+        activeInputPackage = nextPkg
         val inputType = attribute?.inputType ?: TYPE_CLASS_TEXT
         Log.d("IME_DEBUG", "onStartInput pkg=$pkg inputType=$inputType restarting=$restarting")
         SuggestionEngine.onStartSession(pkg, inputType)
