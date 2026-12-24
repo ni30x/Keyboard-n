@@ -397,7 +397,8 @@ class InputHistoryAccessibilityService : AccessibilityService() {
                 sessionId = InputHistoryRecordingEngine.currentLifecycleId,
                 timestamp = System.currentTimeMillis(),
                 failureCategory = CaptureDiagnostics.FailureCategory.NONE,
-                captureConfidence = 1.0f
+                captureConfidence = 1.0f,
+                decisionReason = CaptureDiagnostics.ReasonCode.ACCESSIBILITY_CONNECTED
             )
         )
     }
@@ -408,6 +409,18 @@ class InputHistoryAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         InputHistoryRecordingEngine.setAccessibilityServiceConnected(false)
+        CaptureDiagnostics.record(
+            CaptureDiagnostics.CaptureDiagnosticEvent(
+                source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                eventType = "service_disconnected",
+                sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                timestamp = System.currentTimeMillis(),
+                eventCategory = CaptureDiagnostics.EventCategory.LIFECYCLE,
+                failureCategory = CaptureDiagnostics.FailureCategory.NONE,
+                captureConfidence = 0f,
+                decisionReason = CaptureDiagnostics.ReasonCode.ACCESSIBILITY_DISCONNECTED
+            )
+        )
         return super.onUnbind(intent)
     }
 
@@ -698,7 +711,10 @@ class InputHistoryAccessibilityService : AccessibilityService() {
                         rootPkg != context.packageName &&
                         rootPkg != pkg
                     val recentImePkg = InputHistoryRecordingEngine.getActiveImePackageWithin(500L)
-                    val isStaleForActiveIme = !recentImePkg.isNullOrEmpty() &&
+                    // Only treat as stale-for-IME when the active root has NOT already moved to `pkg`.
+                    val rootConfirmedNewPkg = rootPkg.isNotEmpty() && rootPkg == pkg
+                    val isStaleForActiveIme = !rootConfirmedNewPkg &&
+                        !recentImePkg.isNullOrEmpty() &&
                         recentImePkg != pkg &&
                         recentImePkg == InputHistoryRecordingEngine.currentPackage
                     if (!isStaleForCurrentRoot && !isStaleForActiveIme) {

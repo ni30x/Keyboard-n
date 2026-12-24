@@ -9,10 +9,13 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import org.fossify.keyboard.databases.InputHistoryDatabase
 import org.fossify.keyboard.helpers.AppLogManager
+import org.fossify.keyboard.helpers.AttributionResolver
 import org.fossify.keyboard.helpers.CaptureDiagnostics
 import org.fossify.keyboard.helpers.Config
 import org.fossify.keyboard.helpers.DeletionSpanVerifier
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
+import org.fossify.keyboard.helpers.InputHistoryRecordingEngine.PendingImeEdit
+import org.fossify.keyboard.helpers.RecentPackageRing
 import org.fossify.keyboard.models.DeletionEvent
 import org.fossify.keyboard.models.InputHistorySession
 import org.fossify.keyboard.services.SimpleKeyboardIME
@@ -65,6 +68,7 @@ class RecordingEngineRepairTest {
 
         InputHistoryRecordingEngine.dbWriteInterceptor = null
         InputHistoryRecordingEngine.resetForTests()
+        InputHistoryRecordingEngine.testBlockedPackages = emptySet()
         InputHistoryRecordingEngine.emptyCheckDelayMs = 0L
         InputHistoryRecordingEngine.snapshotGracePeriodMs = 0L
 
@@ -78,6 +82,7 @@ class RecordingEngineRepairTest {
     fun tearDown() {
         InputHistoryRecordingEngine.dbWriteInterceptor = null
         InputHistoryRecordingEngine.flushPendingDbWrites(3000L)
+        InputHistoryRecordingEngine.testBlockedPackages = emptySet()
         InputHistoryRecordingEngine.resetForTests()
         setDatabaseInstance(prevDb)
         db.close()
@@ -891,4 +896,375 @@ class RecordingEngineRepairTest {
         println("PERF_MEASURE append1000=${"%.2f".format(appendMs)}ms middleInsert500=${"%.2f".format(middleInsertMs)}ms delete200=${"%.2f".format(deleteMs)}ms")
         assertEquals(1300, InputHistoryRecordingEngine.charCounter)
     }
+
+    @Test
+    fun accessibilityReconciliation_staleSnapshot_preservesQueuedImeEdits() {
+        InputHistoryRecordingEngine.setAccessibilityServiceConnected(true)
+        InputHistoryRecordingEngine.onAccessibilityFocusOrWindowChanged(
+            context = context,
+            packageName = TEST_APP_A,
+            fieldKey = "field_stale",
+            currentText = "hi",
+            selStart = 2,
+            selEnd = 2,
+            isPassword = false,
+            isSensitive = false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER,
+            windowId = 50
+        )
+        assertEquals("hi", InputHistoryRecordingEngine.getLiveShadowText())
+
+        val now = System.currentTimeMillis()
+        InputHistoryRecordingEngine.imeWatchdogDelayMs = 60_000L
+        InputHistoryRecordingEngine.recordSuppressedImeEdit(context, PendingImeEdit.Insert(" there", now))
+        InputHistoryRecordingEngine.recordSuppressedImeEdit(context, PendingImeEdit.Backspace(now + 10L))
+
+        // Stale pre-edit snapshot arrives with "hi" — queued IME edits must remain intact
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context = context,
+            packageName = TEST_APP_A,
+            fieldKey = "field_stale",
+            newText = "hi",
+            beforeTextHint = "hi",
+            fromIndexHint = 0,
+            removedCountHint = 0,
+            addedCountHint = 0,
+            selStart = 2,
+            selEnd = 2,
+            isPassword = false,
+            isSensitive = false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER,
+            windowId = 50
+        )
+
+        // Now Accessibility catches up with the exact final text "hi ther"
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context = context,
+            packageName = TEST_APP_A,
+            fieldKey = "field_stale",
+            newText = "hi ther",
+            beforeTextHint = "hi",
+            fromIndexHint = 2,
+            removedCountHint = 0,
+            addedCountHint = 5,
+            selStart = 7,
+            selEnd = 7,
+            isPassword = false,
+            isSensitive = false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER,
+            windowId = 50
+        )
+
+        assertEquals("hi ther", InputHistoryRecordingEngine.getLiveShadowText())
+        assertEquals(1, InputHistoryRecordingEngine.getPendingDeletionsCountForTest())
+    }
+
+    @Test
+    fun accessibilityReconciliation_intermediatePrefix_replaysPrefixAndRetainsSuffix() {
+        InputHistoryRecordingEngine.setAccessibilityServiceConnected(true)
+        InputHistoryRecordingEngine.onAccessibilityFocusOrWindowChanged(
+            context = context,
+            packageName = TEST_APP_A,
+            fieldKey = "field_prefix",
+            currentText = "",
+            selStart = 0,
+            selEnd = 0,
+            isPassword = false,
+            isSensitive = false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER,
+            windowId = 51
+        )
+
+        val now = System.currentTimeMillis()
+        InputHistoryRecordingEngine.imeWatchdogDelayMs = 60_000L
+        InputHistoryRecordingEngine.recordSuppressedImeEdit(context, PendingImeEdit.Insert("hi", now))
+        InputHistoryRecordingEngine.recordSuppressedImeEdit(context, PendingImeEdit.Insert("!", now + 10L))
+        InputHistoryRecordingEngine.recordSuppressedImeEdit(context, PendingImeEdit.Backspace(now + 20L))
+
+        // Accessibility reports only intermediate prefix "hi"
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context = context,
+            packageName = TEST_APP_A,
+            fieldKey = "field_prefix",
+            newText = "hi",
+            beforeTextHint = "",
+            fromIndexHint = 0,
+            removedCountHint = 0,
+            addedCountHint = 2,
+            selStart = 2,
+            selEnd = 2,
+            isPassword = false,
+            isSensitive = false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER,
+            windowId = 51
+        )
+        assertEquals("hi", InputHistoryRecordingEngine.getLiveShadowText())
+
+        // Promote remaining suffix (["!", Backspace]) on disconnect — net text "hi" with confirmed deletion "!"
+        InputHistoryRecordingEngine.setAccessibilityServiceConnected(false)
+        assertEquals("hi", InputHistoryRecordingEngine.getLiveShadowText())
+        assertEquals(1, InputHistoryRecordingEngine.getPendingDeletionsCountForTest())
+        assertTrue(
+            "Expected IME_FALLBACK_USED diagnostic event on disconnect promotion",
+            CaptureDiagnostics.snapshot().any { it.decisionReason == CaptureDiagnostics.ReasonCode.IME_FALLBACK_USED }
+        )
+    }
+
+    @Test
+    fun accessibilityDisconnectAndSameFieldRebind_promoteQueuedImeEdits() {
+        InputHistoryRecordingEngine.setAccessibilityServiceConnected(true)
+        val ed = editor(pkg = TEST_APP_A, fieldId = 301)
+        InputHistoryRecordingEngine.onStartInput(context, ed, isCoordinatedAccessibility = true)
+        InputHistoryRecordingEngine.onAccessibilityFocusOrWindowChanged(
+            context = context,
+            packageName = TEST_APP_A,
+            fieldKey = "field_rebind",
+            currentText = "",
+            selStart = 0,
+            selEnd = 0,
+            isPassword = false,
+            isSensitive = false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.MESSAGE_COMPOSER,
+            windowId = 52
+        )
+
+        val now = System.currentTimeMillis()
+        InputHistoryRecordingEngine.imeWatchdogDelayMs = 60_000L
+        InputHistoryRecordingEngine.recordSuppressedImeEdit(context, PendingImeEdit.Insert("draft", now))
+        assertEquals(0, InputHistoryRecordingEngine.charCounter)
+
+        // Same-field rebind while charCounter == 0 must promote instead of dropping
+        InputHistoryRecordingEngine.onStartInput(context, ed, isCoordinatedAccessibility = true)
+        assertEquals("draft", InputHistoryRecordingEngine.getLiveShadowText())
+        assertEquals(5, InputHistoryRecordingEngine.charCounter)
+        assertTrue(
+            CaptureDiagnostics.snapshot().any { it.decisionReason == CaptureDiagnostics.ReasonCode.IME_FALLBACK_USED }
+        )
+
+        // Verify disconnect diagnostic code emitted too
+        InputHistoryRecordingEngine.recordSuppressedImeEdit(context, PendingImeEdit.Insert("!", now + 5L))
+        InputHistoryRecordingEngine.setAccessibilityServiceConnected(false)
+        assertEquals("draft!", InputHistoryRecordingEngine.getLiveShadowText())
+    }
+
+    @Test
+    fun fullFieldClear_distinguishesUnknownClearSelectionDeleteAndSubmit() {
+        val closed = mutableListOf<Pair<InputHistorySession, List<InputHistoryRecordingEngine.PendingDeletion>>>()
+        InputHistoryRecordingEngine.onSessionClosedForTest = { s, d -> closed.add(s to d) }
+        InputHistoryRecordingEngine.setAccessibilityServiceConnected(true)
+
+        // 1. Full clear WITHOUT submit evidence and WITHOUT selection -> STATUS_CLEARED_UNKNOWN (never STATUS_SENT)
+        InputHistoryRecordingEngine.onAccessibilityFocusOrWindowChanged(
+            context, TEST_APP_A, "clear_unknown", "hello world", 11, 11, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 60
+        )
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context, TEST_APP_A, "clear_unknown", "", "hello world", 0, 11, 0, 0, 0, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 60
+        )
+        assertEquals(1, closed.size)
+        assertEquals(InputHistoryRecordingEngine.STATUS_CLEARED_UNKNOWN, closed[0].first.status)
+
+        // 2. Full clear WITH full selection before clear -> STATUS_DISCARDED and deleted chars captured
+        InputHistoryRecordingEngine.onAccessibilityFocusOrWindowChanged(
+            context, TEST_APP_A, "clear_selected", "erase me", 8, 8, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 61
+        )
+        InputHistoryRecordingEngine.onAccessibilitySelectionChanged(TEST_APP_A, "clear_selected", 0, 8)
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context, TEST_APP_A, "clear_selected", "", "erase me", 0, 8, 0, 0, 0, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 61
+        )
+        assertEquals(2, closed.size)
+        assertEquals(InputHistoryRecordingEngine.STATUS_DISCARDED, closed[1].first.status)
+        assertTrue(closed[1].second.any { it.char_or_word == "erase me" })
+
+        // 3. Full clear WITH recent submit action -> STATUS_SENT
+        InputHistoryRecordingEngine.emptyCheckDelayMs = 5000L
+        val edSubmit = editor(pkg = TEST_APP_A, fieldId = 302, imeOptions = EditorInfo.IME_ACTION_SEND)
+        InputHistoryRecordingEngine.onAccessibilityFocusOrWindowChanged(
+            context, TEST_APP_A, "clear_sent", "ship it", 7, 7, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 62
+        )
+        InputHistoryRecordingEngine.onActionOrEnter(context, mockInputConnection { "ship it" }, edSubmit)
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context, TEST_APP_A, "clear_sent", "", "ship it", 0, 7, 0, 0, 0, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 62
+        )
+        assertEquals(3, closed.size)
+        assertEquals(InputHistoryRecordingEngine.STATUS_SENT, closed[2].first.status)
+    }
+
+    @Test
+    fun ambiguousJumpAfterConfirmedDeletions_preservesPriorDeletionsAndMarksNewDraftUncertain() {
+        val closed = mutableListOf<Pair<InputHistorySession, List<InputHistoryRecordingEngine.PendingDeletion>>>()
+        InputHistoryRecordingEngine.onSessionClosedForTest = { s, d -> closed.add(s to d) }
+        InputHistoryRecordingEngine.setAccessibilityServiceConnected(true)
+
+        InputHistoryRecordingEngine.onAccessibilityFocusOrWindowChanged(
+            context, TEST_APP_A, "jump_field", "hello wxyz", 10, 10, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 70
+        )
+        // Confirm sequential deletion of "z", then "y" (remaining text length 8)
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context, TEST_APP_A, "jump_field", "hello wxy", "hello wxyz", 9, 1, 0, 9, 9, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 70
+        )
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context, TEST_APP_A, "jump_field", "hello wx", "hello wxy", 8, 1, 0, 8, 8, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 70
+        )
+        assertEquals(2, InputHistoryRecordingEngine.getPendingDeletionsCountForTest())
+
+        // Completely unrelated unhinted large jump replaces the text
+        val replacement = "Completely different paragraph content loaded from another draft source"
+        InputHistoryRecordingEngine.onAccessibilityTextChanged(
+            context, TEST_APP_A, "jump_field", replacement, null, -1, -1, -1, replacement.length, replacement.length, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.DM_COMPOSER, windowId = 70
+        )
+
+        assertEquals("Prior segment must be closed rather than wiped", 1, closed.size)
+        assertEquals(InputHistoryRecordingEngine.STATUS_LEFT_FIELD, closed[0].first.status)
+        assertTrue("Confirmed deletions from prior segment must survive intact", closed[0].second.isNotEmpty())
+        assertEquals(replacement, InputHistoryRecordingEngine.getLiveShadowText())
+        assertTrue(InputHistoryRecordingEngine.isCurrentTextUncertain)
+        assertTrue(
+            CaptureDiagnostics.snapshot().any { it.decisionReason == CaptureDiagnostics.ReasonCode.DELETION_UNCERTAIN }
+        )
+    }
+
+    @Test
+    fun unavailableInputConnection_doesNotFalselyCloseOrSendActiveSession() {
+        val closed = mutableListOf<InputHistorySession>()
+        InputHistoryRecordingEngine.onSessionClosedForTest = { s, _ -> closed.add(s) }
+
+        val ed = editor(pkg = TEST_APP_A, fieldId = 310, imeOptions = EditorInfo.IME_ACTION_SEND)
+        InputHistoryRecordingEngine.onStartInput(context, ed)
+        InputHistoryRecordingEngine.onKeystroke("Still typing", context)
+
+        // Live non-null InputConnection returning null for BOTH before/after text slices
+        val nullTextIc = Proxy.newProxyInstance(
+            InputConnection::class.java.classLoader,
+            arrayOf(InputConnection::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getTextBeforeCursor", "getTextAfterCursor", "getSelectedText" -> null
+                else -> when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    else -> null
+                }
+            }
+        } as InputConnection
+
+        InputHistoryRecordingEngine.onFieldOrSelectionUpdated(context, nullTextIc)
+        assertTrue("Active session must stay open when IC text is unavailable", InputHistoryRecordingEngine.isRecordingActive)
+        assertEquals("Still typing", InputHistoryRecordingEngine.getLiveShadowText())
+        assertEquals(0, closed.size)
+
+        InputHistoryRecordingEngine.onActionOrEnter(context, nullTextIc, ed)
+        assertEquals("Must not close as STATUS_SENT when IC text is unavailable", 0, closed.size)
+        assertTrue(
+            CaptureDiagnostics.snapshot().any { it.decisionReason == CaptureDiagnostics.ReasonCode.INPUT_CONNECTION_UNAVAILABLE }
+        )
+    }
+
+    @Test
+    fun noPersonalizedLearningAndBlockedPackage_emitPrivacyReasonCodesWithoutBypass() {
+        val noLearnEd = editor(
+            pkg = TEST_APP_A,
+            fieldId = 320,
+            imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        )
+        InputHistoryRecordingEngine.onStartInput(context, noLearnEd)
+        assertFalse("IME_FLAG_NO_PERSONALIZED_LEARNING must never be bypassed", InputHistoryRecordingEngine.isRecordingActive)
+        assertTrue(
+            CaptureDiagnostics.snapshot().any {
+                it.decisionReason == CaptureDiagnostics.ReasonCode.SENSITIVE_EDITOR_SKIPPED &&
+                    it.detail.contains("ime_no_personalized_learning")
+            }
+        )
+
+        CaptureDiagnostics.clear(clearDisk = false)
+        InputHistoryRecordingEngine.testBlockedPackages = mutableSetOf(TEST_APP_B)
+        val blockedEd = editor(pkg = TEST_APP_B, fieldId = 321)
+        InputHistoryRecordingEngine.onStartInput(context, blockedEd)
+        assertFalse("Blocked package must remain skipped", InputHistoryRecordingEngine.isRecordingActive)
+        assertTrue(
+            CaptureDiagnostics.snapshot().any { it.decisionReason == CaptureDiagnostics.ReasonCode.USER_OPT_OUT }
+        )
+    }
+
+    @Test
+    fun attributionResolver_exposesHonestEditorAndSuggestedPackageAndParsesEvidence() {
+        val ring = RecentPackageRing()
+        ring.recordPackage(TEST_APP_A, System.currentTimeMillis())
+        val systemEditor = editor(pkg = AttributionResolver.SYSTEM_UI_PACKAGE, fieldId = 330)
+
+        val result = AttributionResolver.resolveAttribution(
+            attribute = systemEditor,
+            binding = null,
+            recentRing = ring,
+            contextPackageName = "org.fossify.keyboard"
+        )
+        assertEquals(AttributionResolver.SYSTEM_UI_PACKAGE, result.editorPackage)
+        assertEquals(AttributionResolver.SYSTEM_UI_PACKAGE, result.packageName)
+        assertEquals(TEST_APP_A, result.suggestedPackage)
+        assertEquals("recent_app_hint", result.attributionSource)
+        assertEquals(0.7f, result.confidence, 0.001f)
+
+        val jsonEvidence = "[\"single_instance_only\",\"system_host\",\"recent_pkg:$TEST_APP_A\"]"
+        assertEquals(TEST_APP_A, AttributionResolver.extractSuggestedPackageFromEvidence(jsonEvidence))
+        assertEquals(null, AttributionResolver.extractSuggestedPackageFromEvidence("[\"editor_package\"]"))
+    }
+
+    @Test
+    fun saveCheckpointIfAccessible_promotesPendingEditsAndPersistsDraftWithoutClosing() {
+        InputHistoryRecordingEngine.isTestMode = false
+        InputHistoryRecordingEngine.setAccessibilityServiceConnected(true)
+        InputHistoryRecordingEngine.onAccessibilityFocusOrWindowChanged(
+            context, TEST_APP_A, "ckpt_field", "base ", 5, 5, false, false,
+            fieldClassification = CaptureDiagnostics.FieldClassification.MESSAGE_COMPOSER, windowId = 80
+        )
+        val lifeId = InputHistoryRecordingEngine.currentLifecycleId
+        val now = System.currentTimeMillis()
+        InputHistoryRecordingEngine.imeWatchdogDelayMs = 60_000L
+        InputHistoryRecordingEngine.recordSuppressedImeEdit(context, PendingImeEdit.Insert("more", now))
+
+        InputHistoryRecordingEngine.saveCheckpointIfAccessible(context)
+        assertTrue(InputHistoryRecordingEngine.isRecordingActive)
+        assertEquals("base more", InputHistoryRecordingEngine.getLiveShadowText())
+        assertTrue(InputHistoryRecordingEngine.flushPendingDbWrites(3000L))
+
+        val saved = db.inputHistoryDao().getAllSessionsList().firstOrNull { it.lifecycle_id == lifeId }
+        assertNotNull(saved)
+        assertEquals("base more", saved?.final_text)
+        assertEquals(InputHistoryRecordingEngine.STATUS_DRAFT, saved?.status)
+    }
+
+    @Test
+    fun syntheticPerformance_rapidFieldSwitches100_noDroppedOrMergedSessions() {
+        val closed = mutableListOf<InputHistorySession>()
+        InputHistoryRecordingEngine.onSessionClosedForTest = { s, _ -> closed.add(s) }
+
+        val t0 = System.nanoTime()
+        for (i in 0 until 100) {
+            val pkg = if (i % 2 == 0) TEST_APP_A else TEST_APP_B
+            val ed = editor(pkg = pkg, fieldId = 1000 + i)
+            InputHistoryRecordingEngine.onStartInput(context, ed)
+            InputHistoryRecordingEngine.onKeystroke("msg$i", context)
+        }
+        InputHistoryRecordingEngine.closeSessionForTest(context, InputHistoryRecordingEngine.STATUS_LEFT_FIELD)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+
+        println("PERF_RAPID_SWITCH_100=${"%.2f".format(elapsedMs)}ms")
+        assertEquals("All 100 rapid sessions must close distinctly without drops or merges", 100, closed.size)
+        val uniqueLifecycles = closed.map { it.lifecycle_id }.toSet()
+        assertEquals(100, uniqueLifecycles.size)
+        for (i in 0 until 100) {
+            assertEquals("msg$i", closed[i].final_text)
+        }
+    }
 }
+

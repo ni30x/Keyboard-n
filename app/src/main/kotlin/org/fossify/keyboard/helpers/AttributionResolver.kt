@@ -26,8 +26,21 @@ object AttributionResolver {
         val confidence: Float,      // 0f..1f
         val evidence: List<String>, // e.g. ["editor_package"], ["system_host", "recent_pkg:com.whatsapp"]
         val skip: Boolean = false,  // true if sensitive or should not create session
-        val isPasswordField: Boolean = false
+        val isPasswordField: Boolean = false,
+        val editorPackage: String = packageName,
+        val suggestedPackage: String? = null,
+        val attributionSource: String = "unknown"
     )
+
+    fun extractSuggestedPackageFromEvidence(evidence: String?): String? {
+        if (evidence.isNullOrEmpty()) return null
+        val marker = "recent_pkg:"
+        val idx = evidence.indexOf(marker)
+        if (idx < 0) return null
+        val start = idx + marker.length
+        val end = evidence.indexOfAny(charArrayOf('"', ',', ']', ' '), start).takeIf { it >= 0 } ?: evidence.length
+        return evidence.substring(start, end).trim().takeIf { it.isNotEmpty() }
+    }
 
     /**
      * Resolves attribution for an editor session based on:
@@ -59,7 +72,10 @@ object AttributionResolver {
                 confidence = 0f,
                 evidence = listOf("sensitive_field"),
                 skip = true,
-                isPasswordField = false
+                isPasswordField = false,
+                editorPackage = attribute.packageName ?: "unknown",
+                suggestedPackage = null,
+                attributionSource = "sensitive_field"
             )
         }
 
@@ -93,7 +109,10 @@ object AttributionResolver {
                 confidence = 0.95f,
                 evidence = evidenceList,
                 skip = false,
-                isPasswordField = isPasswordField
+                isPasswordField = isPasswordField,
+                editorPackage = rawPkg,
+                suggestedPackage = null,
+                attributionSource = "editor_package"
             )
         }
 
@@ -109,7 +128,7 @@ object AttributionResolver {
 
         val recentOrigin = recentRing.mostRecent(excludePackages = excluded, withinMs = 60_000L)
         if (!recentOrigin.isNullOrEmpty()) {
-            // Medium confidence (0.5f..0.9f)
+            // Medium confidence (0.5f..0.9f): preserve honest editorPackage and expose recentOrigin as suggestedPackage
             evidenceList.add("recent_pkg:$recentOrigin")
             return Attribution(
                 userId = userId,
@@ -117,7 +136,10 @@ object AttributionResolver {
                 confidence = 0.7f,
                 evidence = evidenceList,
                 skip = false,
-                isPasswordField = isPasswordField
+                isPasswordField = isPasswordField,
+                editorPackage = rawPkg.ifEmpty { SYSTEM_UI_PACKAGE },
+                suggestedPackage = recentOrigin,
+                attributionSource = "recent_app_hint"
             )
         }
 
@@ -128,7 +150,10 @@ object AttributionResolver {
             confidence = 0.3f,
             evidence = evidenceList,
             skip = false,
-            isPasswordField = isPasswordField
+            isPasswordField = isPasswordField,
+            editorPackage = rawPkg.ifEmpty { "unknown" },
+            suggestedPackage = null,
+            attributionSource = hostEvidence
         )
     }
 

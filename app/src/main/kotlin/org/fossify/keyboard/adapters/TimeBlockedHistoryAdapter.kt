@@ -340,10 +340,19 @@ class TimeBlockedHistoryAdapter(
                     binding.appGroupChangeButton.text = "Assign app"
                 }
                 minConfidence < 0.9f -> {
+                    val suggestedPkg = item.sessions
+                        .asSequence()
+                        .mapNotNull { org.fossify.keyboard.helpers.AttributionResolver.extractSuggestedPackageFromEvidence(it.session.attribution_evidence) }
+                        .firstOrNull()
+                    val badgeLabel = if (!suggestedPkg.isNullOrEmpty() && suggestedPkg != item.appPackage) {
+                        "likely ${resolvePackageLabel(context, suggestedPkg, suggestedPkg)}"
+                    } else {
+                        "host app"
+                    }
                     binding.appGroupLabel.text = resolvedLabel
                     binding.appGroupPackage.text = item.appPackage
                     binding.appGroupAttributionBadge.visibility = android.view.View.VISIBLE
-                    binding.appGroupAttributionBadge.text = "likely $resolvedLabel"
+                    binding.appGroupAttributionBadge.text = badgeLabel
                     binding.appGroupAttributionBadge.background = GradientDrawable().apply {
                         cornerRadius = 16f
                         setColor(Color.parseColor("#1578909C"))

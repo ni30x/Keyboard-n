@@ -74,6 +74,30 @@ object CaptureDiagnostics {
         COROUTINE_CANCELLED
     }
 
+    /**
+     * Standardized, privacy-safe reason codes recorded in CaptureDiagnosticEvent.decisionReason.
+     * Never contains typed text, passwords, OTPs, clipboard contents, or suggestions.
+     */
+    object ReasonCode {
+        const val SESSION_STARTED = "SESSION_STARTED"
+        const val SESSION_SWITCHED = "SESSION_SWITCHED"
+        const val INPUT_CONNECTION_UNAVAILABLE = "INPUT_CONNECTION_UNAVAILABLE"
+        const val EDITOR_OPERATION_REJECTED = "EDITOR_OPERATION_REJECTED"
+        const val EDITOR_OPERATION_SUCCEEDED = "EDITOR_OPERATION_SUCCEEDED"
+        const val PENDING_SAVE = "PENDING_SAVE"
+        const val SAVE_SUCCEEDED = "SAVE_SUCCEEDED"
+        const val SAVE_FAILED = "SAVE_FAILED"
+        const val ACCESSIBILITY_CONNECTED = "ACCESSIBILITY_CONNECTED"
+        const val ACCESSIBILITY_DISCONNECTED = "ACCESSIBILITY_DISCONNECTED"
+        const val IME_FALLBACK_USED = "IME_FALLBACK_USED"
+        const val DELETION_CONFIRMED = "DELETION_CONFIRMED"
+        const val DELETION_UNCERTAIN = "DELETION_UNCERTAIN"
+        const val SESSION_FINALIZED = "SESSION_FINALIZED"
+        const val ATTRIBUTION_UNAVAILABLE = "ATTRIBUTION_UNAVAILABLE"
+        const val SENSITIVE_EDITOR_SKIPPED = "SENSITIVE_EDITOR_SKIPPED"
+        const val USER_OPT_OUT = "USER_OPT_OUT"
+    }
+
     enum class FieldClassification {
         UNKNOWN,
         MESSAGE_COMPOSER,

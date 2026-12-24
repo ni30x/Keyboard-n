@@ -625,7 +625,18 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
     override fun onKey(code: Int) {
         val inputConnection = currentInputConnection
-        if (keyboard == null || inputConnection == null) {
+        if (keyboard == null) {
+            return
+        }
+        if (inputConnection == null) {
+            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "on_key_no_ic",
+                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.INPUT_CONNECTION_UNAVAILABLE
+                )
+            )
             return
         }
 
@@ -1078,6 +1089,26 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                             ) {
                                 InputHistoryRecordingEngine.onKeystroke(codeChar)
                             }
+                            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                                    eventType = "commit_char_ok",
+                                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.EDITOR_OPERATION_SUCCEEDED,
+                                    detail = "len=1"
+                                )
+                            )
+                        } else {
+                            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                                    eventType = "commit_char_rejected",
+                                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                                    failureCategory = org.fossify.keyboard.helpers.CaptureDiagnostics.FailureCategory.UNAVAILABLE_TEXT_STATE,
+                                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.EDITOR_OPERATION_REJECTED,
+                                    detail = "len=1"
+                                )
+                            )
                         }
                     }
                     lastLocalCommitCode = codeChar.code
@@ -1139,7 +1170,19 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     }
 
     override fun onText(text: String) {
-        val ic = currentInputConnection ?: return
+        val ic = currentInputConnection
+        if (ic == null) {
+            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "on_text_no_ic",
+                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.INPUT_CONNECTION_UNAVAILABLE,
+                    detail = "len=${text.length}"
+                )
+            )
+            return
+        }
         val committed = ic.commitText(text, 1)
         if (committed) {
             recordImeEditOrSuppressed(
@@ -1148,15 +1191,47 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             ) {
                 InputHistoryRecordingEngine.onKeystroke(text)
             }
+            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "commit_text_ok",
+                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.EDITOR_OPERATION_SUCCEEDED,
+                    detail = "len=${text.length}"
+                )
+            )
             lastLocalCommitCode = 0
             lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+        } else {
+            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "commit_text_rejected",
+                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                    failureCategory = org.fossify.keyboard.helpers.CaptureDiagnostics.FailureCategory.UNAVAILABLE_TEXT_STATE,
+                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.EDITOR_OPERATION_REJECTED,
+                    detail = "len=${text.length}"
+                )
+            )
         }
         scheduleShadowDriftCheck()
     }
 
     fun onExternalInsert(text: String) {
         if (text.isEmpty()) return
-        val ic = currentInputConnection ?: return
+        val ic = currentInputConnection
+        if (ic == null) {
+            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "external_insert_no_ic",
+                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.INPUT_CONNECTION_UNAVAILABLE,
+                    detail = "len=${text.length}"
+                )
+            )
+            return
+        }
         val hasSelection = selectionStart != selectionEnd
         val selected = if (hasSelection) ic.getSelectedText(0) else null
         val committed = ic.commitText(text, 1)
@@ -1179,8 +1254,28 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     InputHistoryRecordingEngine.onExternalInsert(this, text)
                 }
             }
+            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "external_insert_ok",
+                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.EDITOR_OPERATION_SUCCEEDED,
+                    detail = "len=${text.length}"
+                )
+            )
             lastLocalCommitCode = 0
             lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+        } else {
+            org.fossify.keyboard.helpers.CaptureDiagnostics.record(
+                org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = org.fossify.keyboard.helpers.CaptureDiagnostics.CaptureSource.IME,
+                    eventType = "external_insert_rejected",
+                    sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                    failureCategory = org.fossify.keyboard.helpers.CaptureDiagnostics.FailureCategory.UNAVAILABLE_TEXT_STATE,
+                    decisionReason = org.fossify.keyboard.helpers.CaptureDiagnostics.ReasonCode.EDITOR_OPERATION_REJECTED,
+                    detail = "len=${text.length}"
+                )
+            )
         }
         flushShadowDriftCheck()
     }
@@ -1694,6 +1789,8 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
             if (!InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) {
                 InputHistoryRecordingEngine.onUserDismissedKeyboard(this)
+            } else {
+                InputHistoryRecordingEngine.saveCheckpointIfAccessible(this)
             }
         }
         return super.onKeyDown(keyCode, event)
@@ -1710,6 +1807,13 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 userDismissed = userDismissedKeyboard,
                 expectedPackage = finishedPkg
             )
+        } else {
+            // Preserve the active Accessibility draft on disk during fast app switch or dismissal
+            // without prematurely tearing down a same-package TYPE_NULL rebind.
+            val matchesActivePkg = finishedPkg.isNullOrEmpty() || finishedPkg == InputHistoryRecordingEngine.currentPackage
+            if (matchesActivePkg) {
+                InputHistoryRecordingEngine.saveCheckpointIfAccessible(this)
+            }
         }
         userDismissedKeyboard = false
     }
