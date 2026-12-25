@@ -123,10 +123,21 @@ class TimeBlockedHistoryAdapter(
                 if (existing == null) {
                     byLifecycle[lid] = item
                 } else {
-                    val itemTime = item.activityTime()
-                    val existingTime = existing.activityTime()
-                    if (itemTime > existingTime || (itemTime == existingTime && item.session.id > existing.session.id)) {
-                        byLifecycle[lid] = item
+                    val isDistinctTerminalPair =
+                        existing.session.record_kind == InputHistoryRecordingEngine.RECORD_KIND_TERMINAL &&
+                            item.session.record_kind == InputHistoryRecordingEngine.RECORD_KIND_TERMINAL &&
+                            existing.session.final_text != item.session.final_text
+                    val isRetryPair =
+                        existing.session.status == InputHistoryRecordingEngine.STATUS_RETRY_SUSPECTED ||
+                            item.session.status == InputHistoryRecordingEngine.STATUS_RETRY_SUSPECTED
+                    if (isDistinctTerminalPair || isRetryPair) {
+                        result.add(item)
+                    } else {
+                        val itemTime = item.activityTime()
+                        val existingTime = existing.activityTime()
+                        if (itemTime > existingTime || (itemTime == existingTime && item.session.id > existing.session.id)) {
+                            byLifecycle[lid] = item
+                        }
                     }
                 }
             }

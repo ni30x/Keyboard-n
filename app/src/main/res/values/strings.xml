@@ -229,7 +229,7 @@
     <string name="password_capture_beta">Encrypted password capture</string>
     <string name="password_capture_beta_summary">Store password entries encrypted in hardware-backed storage. Masked in history until unlocked.</string>
     <string name="password_capture_consent_title">Enable encrypted password capture?</string>
-    <string name="password_capture_consent_body">Encrypted Password Capture records text typed into password fields using Android Keystore AES-256 encryption.\n\n• Passwords are never saved in plaintext, logs, analytics, screenshots, or backups.\n• Entries stay masked (••••••••) and require authentication before viewing or copying.\n• You can turn this off or permanently clear all captured passwords at any time.</string>
+    <string name="password_capture_consent_body">Encrypted Password Capture records text typed into password fields using Android Keystore AES-256 encryption.\n\n• Masked password capture requires using this keyboard as your active keyboard (Android blocks Accessibility from reading masked passwords).\n• Passwords are never saved in plaintext, logs, analytics, screenshots, or backups.\n• Entries stay masked (••••••••) and require authentication before viewing or copying.\n• You can turn this off or permanently clear all captured passwords at any time.</string>
     <string name="password_capture_consent_checkbox">I understand the privacy risks and consent to encrypted password capture</string>
     <string name="password_capture_enable_action">Enable Capture</string>
     <string name="password_capture_enabled_toast">Encrypted password capture enabled</string>

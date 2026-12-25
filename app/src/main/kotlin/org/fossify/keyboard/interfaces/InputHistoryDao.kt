@@ -70,6 +70,9 @@ interface InputHistoryDao {
     @Query("SELECT * FROM input_history WHERE COALESCE(effective_package_name, app_package) = :appPackage AND ((:userId IS NULL AND COALESCE(effective_user_id, user_id) IS NULL) OR COALESCE(effective_user_id, user_id) = :userId) AND lifecycle_id != :lifecycleId AND start_timestamp >= :minTimestamp AND record_kind IN ('VERSION', 'SNAPSHOT', 'TERMINAL')")
     fun findPotentialDuplicates(appPackage: String, userId: Int?, lifecycleId: String, minTimestamp: Long): List<InputHistorySession>
 
+    @Query("SELECT * FROM input_history WHERE lifecycle_id != :lifecycleId AND is_password_entry = 0 AND record_kind IN ('VERSION', 'SNAPSHOT', 'TERMINAL') AND ((start_timestamp >= :minTimestamp AND start_timestamp <= :maxTimestamp) OR (end_timestamp >= :minTimestamp AND end_timestamp <= :maxTimestamp))")
+    fun findRapidDuplicatesAnywhere(lifecycleId: String, minTimestamp: Long, maxTimestamp: Long): List<InputHistorySession>
+
     @Query("SELECT * FROM input_history WHERE lifecycle_id = :lifecycleId ORDER BY end_timestamp DESC, id DESC")
     fun getSessionsByLifecycleId(lifecycleId: String): List<InputHistorySession>
 

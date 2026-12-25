@@ -61,6 +61,47 @@ object PasswordCaptureService {
         return NON_PASSWORD_SENSITIVE_REGEX.containsMatchIn(combined)
     }
 
+    private val PASSWORD_AUTOFILL_HINTS = setOf(
+        "password", "password_new", "newpassword", "new_password", "new-password",
+        "currentpassword", "current_password", "current-password",
+        "confirmpassword", "confirm_password", "confirm-password",
+        "login_password", "user_password"
+    )
+
+    private val PASSWORD_FIELD_REGEX = Regex(
+        """\b(password|passwd|pwd|pass\s*word)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CAMEL_CASE_BOUNDARY = Regex("([a-z])([A-Z])")
+
+    private fun normalizeFieldLabelText(raw: String): String {
+        return raw.replace(CAMEL_CASE_BOUNDARY, "$1 $2")
+            .replace('_', ' ')
+            .replace('-', ' ')
+    }
+
+    fun isPasswordMetadataText(
+        fieldName: String?,
+        hintText: String?,
+        label: String? = null,
+        autofillHints: Array<String>? = null
+    ): Boolean {
+        if (autofillHints != null) {
+            for (hint in autofillHints) {
+                val normalized = hint.lowercase().trim()
+                if (normalized in PASSWORD_AUTOFILL_HINTS) {
+                    return true
+                }
+            }
+        }
+
+        val combined = normalizeFieldLabelText(
+            listOfNotNull(fieldName, hintText, label).joinToString(" ")
+        )
+        return combined.isNotBlank() && PASSWORD_FIELD_REGEX.containsMatchIn(combined)
+    }
+
     fun isPasswordFieldOnly(attribute: EditorInfo?): Boolean {
         if (attribute == null) return false
         if (isNonPasswordSensitiveField(attribute)) return false
@@ -68,11 +109,22 @@ object PasswordCaptureService {
         val inputType = attribute.inputType
         val inputClass = inputType and InputType.TYPE_MASK_CLASS
         val variation = inputType and InputType.TYPE_MASK_VARIATION
-        return inputClass == InputType.TYPE_CLASS_TEXT && (
-            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-            )
+        if (inputClass == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                )
+        ) {
+            return true
+        }
+
+        val extrasHints = attribute.extras?.getStringArray("android.view.autofill.extra.HINTS")
+        return isPasswordMetadataText(
+            fieldName = attribute.fieldName,
+            hintText = attribute.hintText?.toString(),
+            label = attribute.label?.toString(),
+            autofillHints = extrasHints
+        )
     }
 
     fun storeCapturedPassword(context: Context, vaultEntryId: String, secret: String) {

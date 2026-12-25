@@ -17,6 +17,7 @@ import org.fossify.keyboard.helpers.Config
 import org.fossify.keyboard.helpers.ImeFieldMetadata
 import org.fossify.keyboard.helpers.InputContextExtractor
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
+import org.fossify.keyboard.helpers.PasswordCaptureService
 import org.fossify.keyboard.helpers.RecipientContext
 import org.fossify.keyboard.helpers.UiNodeSnapshot
 import org.fossify.keyboard.helpers.WindowContextSnapshot
@@ -58,13 +59,35 @@ class InputHistoryAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastObservedWindowId: Int = -1
 
+    @Volatile
+    private var lastAcceptedFocusEventTimeMs: Long = 0L
+
+    @Volatile
+    private var lastPasswordFieldPkg: String = ""
+
+    @Volatile
+    private var lastPasswordWindowId: Int = -1
+
+    @Volatile
+    private var lastPasswordBounds: Rect? = null
+
+    internal data class EventGuardResult(
+        val accepted: Boolean,
+        val reason: String
+    )
+
     companion object {
         private const val MAX_TRAVERSAL_NODES = 80
         private const val MAX_TRAVERSAL_DEPTH = 12
         private const val MIN_CONTENT_SCAN_INTERVAL_MS = 400L
 
         private val SENSITIVE_FIELD_REGEX = Regex(
-            """\b(password|passcode|pin|pin\s*code|otp|2fa|one\s*[-_]?\s*time\s*[-_]?\s*code|cvv|cvc|card\s*number|credit\s*card|debit\s*card|payment|iban|security\s*code|verification\s*code|secret|credential)\b""",
+            """\b(password|passwd|pwd|pass\s*word|passcode|pin|pin\s*code|otp|2fa|one\s*[-_]?\s*time\s*[-_]?\s*code|cvv|cvc|card\s*number|credit\s*card|debit\s*card|payment|iban|security\s*code|verification\s*code|secret|credential)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val NON_PASSWORD_SENSITIVE_FIELD_REGEX = Regex(
+            """\b(passcode|pin|pin\s*code|otp|2fa|one\s*[-_]?\s*time\s*[-_]?\s*code|cvv|cvc|card\s*number|credit\s*card|debit\s*card|payment|iban|security\s*code|verification\s*code|secret|credential)\b""",
             RegexOption.IGNORE_CASE
         )
 
@@ -74,6 +97,70 @@ class InputHistoryAccessibilityService : AccessibilityService() {
             "com.google.android.permissioncontroller",
             "com.android.permissioncontroller"
         )
+
+        /**
+         * Pure check verifying that an Accessibility event source and the active root refer
+         * to the same verified window and non-transient app package before forming one snapshot.
+         */
+        internal fun evaluateSourceAndRootConsistency(
+            eventPkg: String,
+            sourcePkg: String,
+            sourceWindowId: Int,
+            rootPkg: String,
+            rootWindowId: Int,
+            ownPackageName: String
+        ): EventGuardResult {
+            val isRealRootPkg = rootPkg.isNotEmpty() &&
+                rootPkg !in TRANSIENT_SYSTEM_PACKAGES &&
+                rootPkg != ownPackageName
+            if (sourceWindowId != -1 && rootWindowId != -1 && sourceWindowId != rootWindowId) {
+                return EventGuardResult(false, "source_root_window_mismatch")
+            }
+            if (isRealRootPkg && sourcePkg.isNotEmpty() && sourcePkg != rootPkg) {
+                return EventGuardResult(false, "source_root_package_mismatch")
+            }
+            if (isRealRootPkg && eventPkg.isNotEmpty() && eventPkg != rootPkg) {
+                return EventGuardResult(false, "event_root_package_mismatch")
+            }
+            return EventGuardResult(true, "ok")
+        }
+
+        /**
+         * Pure stale-event guard applied to ALL focus/window transitions (both editable and non-editable).
+         */
+        internal fun evaluateFocusEventStaleness(
+            nodePkg: String,
+            sourceWindowId: Int,
+            rootPkg: String,
+            rootWindowId: Int,
+            ownPackageName: String,
+            eventTimeMs: Long,
+            lastAcceptedFocusEventTimeMs: Long,
+            recentImePkg: String?,
+            activeEnginePkg: String
+        ): EventGuardResult {
+            if (eventTimeMs > 0L && lastAcceptedFocusEventTimeMs > 0L && eventTimeMs < lastAcceptedFocusEventTimeMs) {
+                return EventGuardResult(false, "out_of_order_focus_event")
+            }
+            if (sourceWindowId != -1 && rootWindowId != -1 && sourceWindowId != rootWindowId) {
+                return EventGuardResult(false, "focus_source_root_window_mismatch")
+            }
+            val isRealRootPkg = rootPkg.isNotEmpty() &&
+                rootPkg !in TRANSIENT_SYSTEM_PACKAGES &&
+                rootPkg != ownPackageName
+            if (isRealRootPkg && rootPkg != nodePkg) {
+                return EventGuardResult(false, "focus_stale_for_current_root")
+            }
+            val rootConfirmedNewPkg = rootPkg.isNotEmpty() && rootPkg == nodePkg
+            val isStaleForActiveIme = !rootConfirmedNewPkg &&
+                !recentImePkg.isNullOrEmpty() &&
+                recentImePkg != nodePkg &&
+                recentImePkg == activeEnginePkg
+            if (isStaleForActiveIme) {
+                return EventGuardResult(false, "focus_stale_for_active_ime")
+            }
+            return EventGuardResult(true, "ok")
+        }
 
         internal fun isInputTypePasswordOrSensitive(inputType: Int): Pair<Boolean, Boolean> {
             val inputClass = inputType and InputType.TYPE_MASK_CLASS
@@ -111,6 +198,62 @@ class InputHistoryAccessibilityService : AccessibilityService() {
             }.replace('_', ' ').replace('-', ' ')
 
             return combined.isNotBlank() && SENSITIVE_FIELD_REGEX.containsMatchIn(combined)
+        }
+
+        internal fun isMetadataNonPasswordSensitive(
+            viewIdName: String?,
+            hintText: String?,
+            contentDesc: String?,
+            autofillHints: Array<String>? = null
+        ): Boolean {
+            if (autofillHints != null) {
+                for (hint in autofillHints) {
+                    val norm = hint.replace('_', ' ').replace('-', ' ')
+                    if (NON_PASSWORD_SENSITIVE_FIELD_REGEX.containsMatchIn(norm)) return true
+                }
+            }
+            val combined = buildString {
+                if (!viewIdName.isNullOrEmpty()) append(viewIdName).append(' ')
+                if (!hintText.isNullOrEmpty()) append(hintText).append(' ')
+                if (!contentDesc.isNullOrEmpty()) append(contentDesc)
+            }.replace('_', ' ').replace('-', ' ')
+
+            return combined.isNotBlank() && NON_PASSWORD_SENSITIVE_FIELD_REGEX.containsMatchIn(combined)
+        }
+
+        internal data class AccessibilitySensitivityResult(
+            val isPassword: Boolean,
+            val isSensitive: Boolean
+        )
+
+        internal fun classifyAccessibilityFieldSensitivity(
+            nodeIsPassword: Boolean,
+            typePwd: Boolean,
+            typePin: Boolean,
+            eventIsPassword: Boolean,
+            viewIdName: String?,
+            hintText: String?,
+            contentDesc: String?,
+            labeledByRawText: String?,
+            labeledByViewId: String? = null,
+            parentWrapperHintOrDesc: String? = null,
+            matchesRememberedPasswordBounds: Boolean = false
+        ): AccessibilitySensitivityResult {
+            val isNonPwdMetaSensitive = isMetadataNonPasswordSensitive(viewIdName, hintText, contentDesc) ||
+                isMetadataNonPasswordSensitive(labeledByViewId, labeledByRawText, parentWrapperHintOrDesc)
+            val isPwdMeta = PasswordCaptureService.isPasswordMetadataText(
+                fieldName = viewIdName,
+                hintText = hintText,
+                label = listOfNotNull(contentDesc, labeledByRawText, parentWrapperHintOrDesc).joinToString(" ").ifBlank { null }
+            ) || isMetadataSensitive(viewIdName, hintText, contentDesc) ||
+                isMetadataSensitive(labeledByViewId, labeledByRawText, parentWrapperHintOrDesc)
+            val isPassword = nodeIsPassword ||
+                typePwd ||
+                eventIsPassword ||
+                matchesRememberedPasswordBounds ||
+                (!isNonPwdMetaSensitive && isPwdMeta)
+            val isSensitive = typePin || isNonPwdMetaSensitive
+            return AccessibilitySensitivityResult(isPassword = isPassword, isSensitive = isSensitive)
         }
 
         internal fun buildFieldKey(
@@ -351,19 +494,24 @@ class InputHistoryAccessibilityService : AccessibilityService() {
             )
         }
 
-        private fun readLabeledByText(node: AccessibilityNodeInfo): String? {
+        private fun readLabeledByRawInfo(node: AccessibilityNodeInfo): Pair<String?, String?> {
             var labelNode: AccessibilityNodeInfo? = null
             return try {
-                labelNode = node.labeledBy ?: return null
-                if (labelNode.isPassword) return null
-                val raw = labelNode.text?.toString()?.trim()
-                    ?: labelNode.contentDescription?.toString()?.trim()
-                raw?.takeIf { it.isNotEmpty() && !isMetadataSensitive(labelNode.viewIdResourceName, it, null) }
+                labelNode = node.labeledBy ?: return null to null
+                if (labelNode.isPassword) return null to labelNode.viewIdResourceName
+                val raw = labelNode.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: labelNode.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                raw to labelNode.viewIdResourceName
             } catch (_: Exception) {
-                null
+                null to null
             } finally {
                 safeRecycleStatic(labelNode)
             }
+        }
+
+        private fun readLabeledByText(node: AccessibilityNodeInfo): String? {
+            val (raw, labelViewId) = readLabeledByRawInfo(node)
+            return raw?.takeIf { it.isNotEmpty() && !isMetadataSensitive(labelViewId, it, null) }
         }
 
         @Suppress("DEPRECATION")
@@ -482,24 +630,58 @@ class InputHistoryAccessibilityService : AccessibilityService() {
         var rootNode: AccessibilityNodeInfo? = null
         try {
             sourceNode = event.source
+            val eventTimeMs = event.eventTime
+            val receiveTimeMs = System.currentTimeMillis()
+            val eventRootNode = try { rootInActiveWindow } catch (_: Exception) { null }
+            rootNode = eventRootNode
+            val rootWinId = try { eventRootNode?.windowId ?: -1 } catch (_: Exception) { -1 }
+            val rootPkg = try { eventRootNode?.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { "" }
+
             val snapshot = if (sourceNode != null) {
                 val srcWinId = try { sourceNode.windowId } catch (_: Exception) { -1 }
+                val srcPkg = try { sourceNode.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { "" }
+                val consistency = evaluateSourceAndRootConsistency(
+                    eventPkg = pkg,
+                    sourcePkg = srcPkg,
+                    sourceWindowId = srcWinId,
+                    rootPkg = rootPkg,
+                    rootWindowId = rootWinId,
+                    ownPackageName = context.packageName
+                )
+                if (!consistency.accepted) {
+                    CaptureDiagnostics.record(
+                        CaptureDiagnostics.CaptureDiagnosticEvent(
+                            source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                            eventType = "text_changed_rejected_stale",
+                            sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                            timestamp = receiveTimeMs,
+                            monotonicTimestampMs = eventTimeMs,
+                            eventCategory = CaptureDiagnostics.EventCategory.RECONCILIATION,
+                            failureCategory = CaptureDiagnostics.FailureCategory.APP_TRANSITION,
+                            decisionReason = CaptureDiagnostics.ReasonCode.SESSION_ID_MISMATCH,
+                            detail = "pkg=$pkg srcWin=$srcWinId rootWin=$rootWinId gen=${InputHistoryRecordingEngine.currentTransitionGeneration} stale=true reason=${consistency.reason}"
+                        )
+                    )
+                    return
+                }
                 val windowSwitched = srcWinId != -1 && srcWinId != lastObservedWindowId
                 val windowSnapshot = if (windowSwitched) {
-                    lastObservedWindowId = srcWinId
-                    rootNode = try { rootInActiveWindow } catch (_: Exception) { null }
                     buildWindowContextSnapshot(rootNode, sourceNode, pkg)
                 } else {
                     null
                 }
                 val initialSnap = extractNodeSnapshot(sourceNode, pkg, event, windowSnapshot)
-                if (!initialSnap.isEditable) {
-                    if (rootNode == null) {
-                        rootNode = try { rootInActiveWindow } catch (_: Exception) { null }
-                    }
+                val resolvedSnap = if (!initialSnap.isEditable) {
                     fallbackFocusedNode = rootNode?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                     val fb = fallbackFocusedNode
-                    if (fb != null && fb !== sourceNode && try { fb.isEditable } catch (_: Exception) { false }) {
+                    val fbWinId = try { fb?.windowId ?: -1 } catch (_: Exception) { -1 }
+                    val fbPkg = try { fb?.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { "" }
+                    val fbMatches = fb != null &&
+                        fb !== sourceNode &&
+                        (fbWinId == -1 || rootWinId == -1 || fbWinId == rootWinId) &&
+                        (fbPkg.isEmpty() || fbPkg == pkg) &&
+                        try { fb.isEditable } catch (_: Exception) { false }
+                    if (fbMatches) {
                         val fbWinSnap = buildWindowContextSnapshot(rootNode, fb, pkg)
                         extractNodeSnapshot(fb, pkg, event, fbWinSnap)
                     } else {
@@ -508,6 +690,10 @@ class InputHistoryAccessibilityService : AccessibilityService() {
                 } else {
                     initialSnap
                 }
+                if (windowSwitched && resolvedSnap.isEditable && !resolvedSnap.isPassword && !resolvedSnap.isSensitive) {
+                    lastObservedWindowId = srcWinId
+                }
+                resolvedSnap
             } else {
                 // Node unavailable: inspect event metadata carefully without inventing text
                 if (event.isPassword) {
@@ -632,7 +818,9 @@ class InputHistoryAccessibilityService : AccessibilityService() {
                 fieldIdentityStatus = snapshot.identityStatus,
                 detectionSource = snapshot.detectionSource,
                 recipientContext = snapshot.recipientContext,
-                windowId = snapshot.windowId
+                windowId = snapshot.windowId,
+                eventTimeMs = eventTimeMs,
+                rootWindowId = rootWinId
             )
         } finally {
             safeRecycle(fallbackFocusedNode)
@@ -650,7 +838,7 @@ class InputHistoryAccessibilityService : AccessibilityService() {
                 InputHistoryRecordingEngine.onAccessibilityBlockedOrSensitive(
                     context = context,
                     packageName = pkg,
-                    reason = "selection_sensitive"
+                    reason = if (snapshot.isPassword) "selection_password" else "selection_sensitive"
                 )
                 return
             }
@@ -677,7 +865,12 @@ class InputHistoryAccessibilityService : AccessibilityService() {
         var windowFallbackFocus: AccessibilityNodeInfo? = null
         try {
             sourceNode = event.source
+            val eventTimeMs = event.eventTime
+            val receiveTimeMs = System.currentTimeMillis()
             rootNode = try { rootInActiveWindow } catch (_: Exception) { null }
+            val rootWinId = try { rootNode?.windowId ?: -1 } catch (_: Exception) { -1 }
+            val rootPkg = try { rootNode?.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { "" }
+            val recentImePkg = InputHistoryRecordingEngine.getActiveImePackageWithin(500L)
             var effectiveRootNode = rootNode
             val candidateNode = if (sourceNode != null && try { sourceNode.isEditable } catch (_: Exception) { false }) {
                 sourceNode
@@ -705,23 +898,39 @@ class InputHistoryAccessibilityService : AccessibilityService() {
                 if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                     pkg !in TRANSIENT_SYSTEM_PACKAGES
                 ) {
-                    val rootPkg = try { rootNode?.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { "" }
-                    val isStaleForCurrentRoot = rootPkg.isNotEmpty() &&
-                        rootPkg !in TRANSIENT_SYSTEM_PACKAGES &&
-                        rootPkg != context.packageName &&
-                        rootPkg != pkg
-                    val recentImePkg = InputHistoryRecordingEngine.getActiveImePackageWithin(500L)
-                    // Only treat as stale-for-IME when the active root has NOT already moved to `pkg`.
-                    val rootConfirmedNewPkg = rootPkg.isNotEmpty() && rootPkg == pkg
-                    val isStaleForActiveIme = !rootConfirmedNewPkg &&
-                        !recentImePkg.isNullOrEmpty() &&
-                        recentImePkg != pkg &&
-                        recentImePkg == InputHistoryRecordingEngine.currentPackage
-                    if (!isStaleForCurrentRoot && !isStaleForActiveIme) {
+                    val guard = evaluateFocusEventStaleness(
+                        nodePkg = pkg,
+                        sourceWindowId = event.windowId,
+                        rootPkg = rootPkg,
+                        rootWindowId = rootWinId,
+                        ownPackageName = context.packageName,
+                        eventTimeMs = eventTimeMs,
+                        lastAcceptedFocusEventTimeMs = lastAcceptedFocusEventTimeMs,
+                        recentImePkg = recentImePkg,
+                        activeEnginePkg = InputHistoryRecordingEngine.currentPackage
+                    )
+                    if (guard.accepted) {
+                        if (eventTimeMs > 0L) lastAcceptedFocusEventTimeMs = eventTimeMs
                         lastObservedWindowId = -1
                         InputHistoryRecordingEngine.onAccessibilityWindowChangedWithoutEditableFocus(
                             context = context,
-                            packageName = pkg
+                            packageName = pkg,
+                            eventTimeMs = eventTimeMs,
+                            rootWindowId = rootWinId
+                        )
+                    } else {
+                        CaptureDiagnostics.record(
+                            CaptureDiagnostics.CaptureDiagnosticEvent(
+                                source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                                eventType = "focus_rejected_stale",
+                                sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                                timestamp = receiveTimeMs,
+                                monotonicTimestampMs = eventTimeMs,
+                                eventCategory = CaptureDiagnostics.EventCategory.RECONCILIATION,
+                                failureCategory = CaptureDiagnostics.FailureCategory.APP_TRANSITION,
+                                decisionReason = CaptureDiagnostics.ReasonCode.SESSION_ID_MISMATCH,
+                                detail = "pkg=$pkg srcWin=${event.windowId} rootWin=$rootWinId gen=${InputHistoryRecordingEngine.currentTransitionGeneration} stale=true reason=${guard.reason}"
+                            )
                         )
                     }
                 }
@@ -731,8 +940,40 @@ class InputHistoryAccessibilityService : AccessibilityService() {
             val nodePkg = candidateNode.packageName?.toString()?.trim().orEmpty().ifEmpty { pkg }
             if (nodePkg == context.packageName) return
 
+            val candidateWinId = try { candidateNode.windowId } catch (_: Exception) { -1 }
+            val effectiveRootWinId = try { effectiveRootNode?.windowId ?: rootWinId } catch (_: Exception) { rootWinId }
+            val effectiveRootPkg = try { effectiveRootNode?.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { rootPkg }
+            val focusGuard = evaluateFocusEventStaleness(
+                nodePkg = nodePkg,
+                sourceWindowId = candidateWinId,
+                rootPkg = effectiveRootPkg,
+                rootWindowId = effectiveRootWinId,
+                ownPackageName = context.packageName,
+                eventTimeMs = eventTimeMs,
+                lastAcceptedFocusEventTimeMs = lastAcceptedFocusEventTimeMs,
+                recentImePkg = recentImePkg,
+                activeEnginePkg = InputHistoryRecordingEngine.currentPackage
+            )
+            if (!focusGuard.accepted) {
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                        eventType = "focus_rejected_stale",
+                        sessionId = InputHistoryRecordingEngine.currentLifecycleId,
+                        timestamp = receiveTimeMs,
+                        monotonicTimestampMs = eventTimeMs,
+                        eventCategory = CaptureDiagnostics.EventCategory.RECONCILIATION,
+                        failureCategory = CaptureDiagnostics.FailureCategory.APP_TRANSITION,
+                        decisionReason = CaptureDiagnostics.ReasonCode.SESSION_ID_MISMATCH,
+                        detail = "pkg=$nodePkg srcWin=$candidateWinId rootWin=$effectiveRootWinId gen=${InputHistoryRecordingEngine.currentTransitionGeneration} stale=true reason=${focusGuard.reason}"
+                    )
+                )
+                return
+            }
+
             val windowSnapshot = buildWindowContextSnapshot(effectiveRootNode, candidateNode, nodePkg)
             lastObservedWindowId = windowSnapshot.windowId
+            if (eventTimeMs > 0L) lastAcceptedFocusEventTimeMs = eventTimeMs
 
             val snapshot = extractNodeSnapshot(candidateNode, nodePkg, event, windowSnapshot)
             if (snapshot.isPassword || snapshot.isSensitive) {
@@ -778,7 +1019,9 @@ class InputHistoryAccessibilityService : AccessibilityService() {
                 fieldIdentityStatus = snapshot.identityStatus,
                 detectionSource = snapshot.detectionSource,
                 recipientContext = snapshot.recipientContext,
-                windowId = snapshot.windowId
+                windowId = snapshot.windowId,
+                eventTimeMs = eventTimeMs,
+                rootWindowId = effectiveRootWinId
             )
         } finally {
             safeRecycle(windowFallbackFocus)
@@ -859,6 +1102,9 @@ class InputHistoryAccessibilityService : AccessibilityService() {
 
             val nodePkg = focusedNode.packageName?.toString()?.trim().orEmpty().ifEmpty { pkg }
             if (nodePkg != InputHistoryRecordingEngine.currentPackage) return
+            val rootWinId = try { rootNode.windowId } catch (_: Exception) { -1 }
+            val focusWinId = try { focusedNode.windowId } catch (_: Exception) { -1 }
+            if (rootWinId != -1 && focusWinId != -1 && rootWinId != focusWinId) return
 
             val windowSnapshot = buildWindowContextSnapshot(rootNode, focusedNode, nodePkg)
             lastObservedWindowId = windowSnapshot.windowId
@@ -868,7 +1114,7 @@ class InputHistoryAccessibilityService : AccessibilityService() {
                 InputHistoryRecordingEngine.onAccessibilityBlockedOrSensitive(
                     context = context,
                     packageName = nodePkg,
-                    reason = "content_change_sensitive"
+                    reason = if (snapshot.isPassword) "content_change_password" else "content_change_sensitive"
                 )
                 return
             }
@@ -915,11 +1161,42 @@ class InputHistoryAccessibilityService : AccessibilityService() {
         } else {
             null
         }
-        val labeledByText = readLabeledByText(node)
+        val (labeledByRaw, labeledByViewId) = readLabeledByRawInfo(node)
+        val labeledByText = labeledByRaw?.takeIf { !isMetadataSensitive(labeledByViewId, it, null) }
         val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
-        val isPassword = node.isPassword || typePwd || (event?.isPassword == true)
-        val isSensitive = typePin || isMetadataSensitive(viewId, hintText, contentDesc)
-        val isEditable = node.isEditable
+        val nodeBounds = Rect().also { r -> try { node.getBoundsInScreen(r) } catch (_: Exception) {} }
+        val nodeWinId = windowSnapshot?.windowId?.takeIf { it != -1 } ?: try { node.windowId } catch (_: Exception) { -1 }
+        val parentWrapperHint = extractSingleEditableParentLabel(windowSnapshot)
+        val matchesRememberedPassword = !nodeBounds.isEmpty &&
+            packageName.isNotEmpty() &&
+            packageName == lastPasswordFieldPkg &&
+            (nodeWinId == -1 || lastPasswordWindowId == -1 || nodeWinId == lastPasswordWindowId) &&
+            nodeBounds == lastPasswordBounds
+        val sensitivity = classifyAccessibilityFieldSensitivity(
+            nodeIsPassword = try { node.isPassword } catch (_: Exception) { false },
+            typePwd = typePwd,
+            typePin = typePin,
+            eventIsPassword = (event?.isPassword == true),
+            viewIdName = viewId,
+            hintText = hintText,
+            contentDesc = contentDesc,
+            labeledByRawText = labeledByRaw,
+            labeledByViewId = labeledByViewId,
+            parentWrapperHintOrDesc = parentWrapperHint,
+            matchesRememberedPasswordBounds = matchesRememberedPassword
+        )
+        val isPassword = sensitivity.isPassword
+        val isSensitive = sensitivity.isSensitive
+        val isEditable = try { node.isEditable } catch (_: Exception) { false }
+        if (isEditable && !nodeBounds.isEmpty) {
+            if (isPassword) {
+                lastPasswordFieldPkg = packageName
+                lastPasswordWindowId = nodeWinId
+                lastPasswordBounds = Rect(nodeBounds)
+            } else if (!isSensitive) {
+                clearRememberedPasswordField()
+            }
+        }
 
         val rawNodeText = node.text?.toString()
         val resolvedText: String? = when {
@@ -996,6 +1273,26 @@ class InputHistoryAccessibilityService : AccessibilityService() {
             recipientContext = contextResult?.recipientContext ?: RecipientContext.UNKNOWN,
             windowId = windowId
         )
+    }
+
+    private fun extractSingleEditableParentLabel(windowSnapshot: WindowContextSnapshot?): String? {
+        if (windowSnapshot == null || windowSnapshot.focusedNodeIndex !in windowSnapshot.nodes.indices) return null
+        val focused = windowSnapshot.nodes[windowSnapshot.focusedNodeIndex]
+        val parentIdx = focused.parentIndex
+        if (parentIdx !in windowSnapshot.nodes.indices) return null
+        val editableSiblings = windowSnapshot.nodes.count { it.parentIndex == parentIdx && it.isEditable }
+        if (editableSiblings > 1) return null
+        val parent = windowSnapshot.nodes[parentIdx]
+        return listOfNotNull(parent.hintText, parent.contentDescription, parent.viewIdResourceName)
+            .joinToString(" ")
+            .trim()
+            .takeIf { it.isNotEmpty() }
+    }
+
+    private fun clearRememberedPasswordField() {
+        lastPasswordFieldPkg = ""
+        lastPasswordWindowId = -1
+        lastPasswordBounds = null
     }
 
     private fun safeRecycle(node: AccessibilityNodeInfo?) {

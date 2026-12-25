@@ -135,15 +135,30 @@ class AsyncDuplicateAndSnapshotTest {
         )
         InputHistoryRecordingEngine.testCommittedSessions.add(base)
 
-        // Different app
-        val diffApp = base.copy(id = 0L, app_package = "com.slack", lifecycle_id = "lifecycle_2")
-        val resApp = InputHistoryRecordingEngine.checkAndAssignDuplicateGroup(null, diffApp)
-        assertNull("Different app package must not assign duplicate group", resApp.duplicate_group_id)
+        val laterStart = base.end_timestamp + 30_000L
+        val laterEnd = laterStart + 1_000L
 
-        // Different user
-        val diffUser = base.copy(id = 0L, user_id = 10, lifecycle_id = "lifecycle_3")
+        // Different app outside rapid window
+        val diffApp = base.copy(
+            id = 0L,
+            app_package = "com.slack",
+            lifecycle_id = "lifecycle_2",
+            start_timestamp = laterStart,
+            end_timestamp = laterEnd
+        )
+        val resApp = InputHistoryRecordingEngine.checkAndAssignDuplicateGroup(null, diffApp)
+        assertNull("Different app package outside rapid window must not assign duplicate group", resApp.duplicate_group_id)
+
+        // Different user outside rapid window
+        val diffUser = base.copy(
+            id = 0L,
+            user_id = 10,
+            lifecycle_id = "lifecycle_3",
+            start_timestamp = laterStart,
+            end_timestamp = laterEnd
+        )
         val resUser = InputHistoryRecordingEngine.checkAndAssignDuplicateGroup(null, diffUser)
-        assertNull("Different userId must not assign duplicate group", resUser.duplicate_group_id)
+        assertNull("Different userId outside rapid window must not assign duplicate group", resUser.duplicate_group_id)
 
         // Same lifecycle ID
         val sameLifecycle = base.copy(id = 0L, lifecycle_id = "lifecycle_1")

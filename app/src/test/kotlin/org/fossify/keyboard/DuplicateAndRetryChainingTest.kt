@@ -34,14 +34,16 @@ class DuplicateAndRetryChainingTest {
         text: String = "Thanks",
         pkg: String = "com.whatsapp",
         userId: Int? = 0,
-        lifecycleId: String = "lifecycle_1"
+        lifecycleId: String = "lifecycle_1",
+        startTimestamp: Long = System.currentTimeMillis() - 2000L,
+        endTimestamp: Long = System.currentTimeMillis() - 1000L
     ): InputHistorySession {
         return InputHistorySession(
             id = id,
             app_package = pkg,
             app_label = "WhatsApp",
-            start_timestamp = System.currentTimeMillis() - 2000L,
-            end_timestamp = System.currentTimeMillis() - 1000L,
+            start_timestamp = startTimestamp,
+            end_timestamp = endTimestamp,
             status = InputHistoryRecordingEngine.STATUS_SENT,
             final_text = text,
             initial_text = "",
@@ -128,24 +130,54 @@ class DuplicateAndRetryChainingTest {
 
     @Test
     fun testDuplicate_CrossInstance_DifferentUserId() {
-        val s1 = createBaseSession(id = 1L, text = "Meeting tomorrow", userId = 0, lifecycleId = "lifecycle_1")
+        val now = System.currentTimeMillis()
+        val s1 = createBaseSession(
+            id = 1L,
+            text = "Meeting tomorrow",
+            userId = 0,
+            lifecycleId = "lifecycle_1",
+            startTimestamp = now - 30_000L,
+            endTimestamp = now - 29_000L
+        )
         InputHistoryRecordingEngine.testCommittedSessions.add(s1)
 
-        val s2 = createBaseSession(id = 2L, text = "Meeting tomorrow", userId = 10, lifecycleId = "lifecycle_2")
+        val s2 = createBaseSession(
+            id = 2L,
+            text = "Meeting tomorrow",
+            userId = 10,
+            lifecycleId = "lifecycle_2",
+            startTimestamp = now,
+            endTimestamp = now + 500L
+        )
         val result = InputHistoryRecordingEngine.checkAndAssignDuplicateGroup(null, s2)
 
-        assertNull("Different userId should not be flagged as duplicate", result.duplicate_group_id)
+        assertNull("Different userId outside rapid window should not be flagged as duplicate", result.duplicate_group_id)
     }
 
     @Test
     fun testDuplicate_CrossApp_DifferentPackage() {
-        val s1 = createBaseSession(id = 1L, text = "Meeting tomorrow", pkg = "com.whatsapp", lifecycleId = "lifecycle_1")
+        val now = System.currentTimeMillis()
+        val s1 = createBaseSession(
+            id = 1L,
+            text = "Meeting tomorrow",
+            pkg = "com.whatsapp",
+            lifecycleId = "lifecycle_1",
+            startTimestamp = now - 30_000L,
+            endTimestamp = now - 29_000L
+        )
         InputHistoryRecordingEngine.testCommittedSessions.add(s1)
 
-        val s2 = createBaseSession(id = 2L, text = "Meeting tomorrow", pkg = "com.slack", lifecycleId = "lifecycle_2")
+        val s2 = createBaseSession(
+            id = 2L,
+            text = "Meeting tomorrow",
+            pkg = "com.slack",
+            lifecycleId = "lifecycle_2",
+            startTimestamp = now,
+            endTimestamp = now + 500L
+        )
         val result = InputHistoryRecordingEngine.checkAndAssignDuplicateGroup(null, s2)
 
-        assertNull("Different package should not be flagged as duplicate", result.duplicate_group_id)
+        assertNull("Different package outside rapid window should not be flagged as duplicate", result.duplicate_group_id)
     }
 
     @Test

@@ -384,7 +384,11 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         val nextPkg = pkg.trim().ifEmpty { null }
         val prevPkg = activeInputPackage
         if (prevPkg != null && nextPkg != null && prevPkg != nextPkg) {
-            InputHistoryRecordingEngine.flushPendingImeRecovery(this, actualFieldText = null)
+            InputHistoryRecordingEngine.flushPendingImeRecovery(
+                context = this,
+                actualFieldText = null,
+                expectedPackage = prevPkg
+            )
         }
         activeInputPackage = nextPkg
         val inputType = attribute?.inputType ?: TYPE_CLASS_TEXT
@@ -1791,7 +1795,11 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK && isInputViewShown) {
             userDismissedKeyboard = true
-            InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
+            InputHistoryRecordingEngine.flushPendingImeRecovery(
+                context = this,
+                actualFieldText = readCurrentFieldText(currentInputConnection),
+                expectedPackage = activeInputPackage
+            )
             if (!InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) {
                 InputHistoryRecordingEngine.onUserDismissedKeyboard(this)
             } else {
@@ -1805,20 +1813,24 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         super.onFinishInput()
         shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
         val finishedPkg = activeInputPackage
-        InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
+        val matchesActivePkg = finishedPkg.isNullOrEmpty() || finishedPkg == InputHistoryRecordingEngine.currentPackage
+        if (matchesActivePkg) {
+            InputHistoryRecordingEngine.flushPendingImeRecovery(
+                context = this,
+                actualFieldText = readCurrentFieldText(currentInputConnection),
+                expectedPackage = finishedPkg
+            )
+        }
         if (!InputHistoryRecordingEngine.isImeFallbackSuppressedForAccessibility(this)) {
             InputHistoryRecordingEngine.onFinishInput(
                 context = this,
                 userDismissed = userDismissedKeyboard,
                 expectedPackage = finishedPkg
             )
-        } else {
+        } else if (matchesActivePkg) {
             // Preserve the active Accessibility draft on disk during fast app switch or dismissal
             // without prematurely tearing down a same-package TYPE_NULL rebind.
-            val matchesActivePkg = finishedPkg.isNullOrEmpty() || finishedPkg == InputHistoryRecordingEngine.currentPackage
-            if (matchesActivePkg) {
-                InputHistoryRecordingEngine.saveCheckpointIfAccessible(this)
-            }
+            InputHistoryRecordingEngine.saveCheckpointIfAccessible(this)
         }
         userDismissedKeyboard = false
     }
@@ -1826,14 +1838,22 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     override fun onWindowHidden() {
         super.onWindowHidden()
         shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
-        InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
+        InputHistoryRecordingEngine.flushPendingImeRecovery(
+            context = this,
+            actualFieldText = readCurrentFieldText(currentInputConnection),
+            expectedPackage = activeInputPackage
+        )
         InputHistoryRecordingEngine.flushPendingVersion(this)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
-        InputHistoryRecordingEngine.flushPendingImeRecovery(this, readCurrentFieldText(currentInputConnection))
+        InputHistoryRecordingEngine.flushPendingImeRecovery(
+            context = this,
+            actualFieldText = readCurrentFieldText(currentInputConnection),
+            expectedPackage = activeInputPackage
+        )
         InputHistoryRecordingEngine.flushPendingVersion(this)
         try {
             org.fossify.keyboard.helpers.TouchPersonalizationManager.getInstance(this).flushOnPause()

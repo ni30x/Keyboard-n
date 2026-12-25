@@ -244,7 +244,59 @@ object InputHistoryRecordingEngine {
         data class ExternalInsert(val text: String, val timestamp: Long) : PendingImeEdit()
     }
 
-    private val pendingSuppressedImeEdits = ArrayList<PendingImeEdit>()
+    /**
+     * Immutable owner identity captured when a suppressed IME edit is queued.
+     * Prevents delayed flushes or watchdog timers from replaying edits into a different session.
+     */
+    internal data class PendingEditOwner(
+        val operationId: Long,
+        val lifecycleId: String,
+        val sessionToken: Long,
+        val fieldKey: String,
+        val packageName: String,
+        val monotonicTimestampMs: Long,
+        val transitionGeneration: Long
+    )
+
+    private data class OwnedPendingImeEdit(
+        val edit: PendingImeEdit,
+        val owner: PendingEditOwner
+    )
+
+    /**
+     * Monotonic identity representing the latest accepted app/window/field transition.
+     */
+    internal data class ActiveTransition(
+        val generation: Long,
+        val packageName: String,
+        val windowId: Int,
+        val fieldKey: String,
+        val lifecycleId: String,
+        val eventTimeMs: Long
+    )
+
+    private val transitionGenerationCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+    @Volatile
+    internal var activeTransition: ActiveTransition? = null
+        private set
+
+    @Volatile
+    private var lastAcceptedAccessibilityEventTimeMs: Long = 0L
+
+    internal var monotonicEventClockMs: () -> Long = {
+        try {
+            val uptime = android.os.SystemClock.uptimeMillis()
+            if (uptime > 0L) uptime else System.nanoTime() / 1_000_000L
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
+    }
+
+    internal val currentTransitionGeneration: Long
+        get() = activeTransition?.generation ?: transitionGenerationCounter.get()
+
+    private val pendingSuppressedImeEdits = ArrayList<OwnedPendingImeEdit>()
     private var pendingImeWatchdogJob: Job? = null
     var imeWatchdogDelayMs: Long = 350L
 
@@ -565,7 +617,14 @@ object InputHistoryRecordingEngine {
         if (initialFieldText.isNullOrEmpty()) return false
         // Never revive a finalized discarded session as an editable draft
         if (candidateStatus == STATUS_DISCARDED) return false
-        val terminalCompletedStatuses = setOf(STATUS_SENT, STATUS_DISCARDED, STATUS_SUBMITTED_QUERY)
+        val terminalCompletedStatuses = setOf(
+            STATUS_SENT,
+            STATUS_DISCARDED,
+            STATUS_SUBMITTED_QUERY,
+            STATUS_CLEARED_UNKNOWN,
+            STATUS_LEFT_FIELD,
+            STATUS_SEND_FAILED_SUSPECTED
+        )
         if (candidateStatus !in terminalCompletedStatuses) {
             return true
         }
@@ -1508,6 +1567,16 @@ object InputHistoryRecordingEngine {
 
             activeSessionToken++
             val sessionToken = activeSessionToken
+            val newGen = transitionGenerationCounter.incrementAndGet()
+            val transitionEventTime = monotonicEventClockMs()
+            activeTransition = ActiveTransition(
+                generation = newGen,
+                packageName = resolvedPkg,
+                windowId = -1,
+                fieldKey = newSessionCompositeKey,
+                lifecycleId = currentLifecycleId,
+                eventTimeMs = transitionEventTime
+            )
 
             val initialStr = initialFieldText ?: ""
             lastVersionAt = now
@@ -1775,6 +1844,32 @@ object InputHistoryRecordingEngine {
         reason: String = "sensitive_or_excluded"
     ) {
         synchronized(engineLock) {
+            val isPasswordOnlyAccessibilityReason = reason in setOf(
+                "password_field",
+                "event_password",
+                "focus_password",
+                "selection_password",
+                "content_change_password"
+            )
+            val matchesCurrentOrUnknown = packageName == null || packageName == currentPackage
+            val preserveOptInImePasswordSession = isPasswordOnlyAccessibilityReason &&
+                matchesCurrentOrUnknown &&
+                isRecordingActive &&
+                isCurrentSessionPassword &&
+                !isIncognitoImeActive &&
+                context != null &&
+                PasswordCaptureService.canCapturePasswords(context)
+
+            if (preserveOptInImePasswordSession) {
+                // Accessibility never reads password text; keep the user's explicit opt-in,
+                // consent-gated, encrypted IME password session running undisturbed.
+                isAccessibilitySessionActive = false
+                accessibilityConfirmedForSession = false
+                currentRecipientContext = RecipientContext.UNKNOWN
+                currentWindowId = -1
+                return
+            }
+
             CaptureDiagnostics.record(
                 CaptureDiagnostics.CaptureDiagnosticEvent(
                     source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
@@ -1791,7 +1886,6 @@ object InputHistoryRecordingEngine {
                     detail = "pkg=${packageName ?: currentPackage} reason=$reason"
                 )
             )
-            val matchesCurrentOrUnknown = packageName == null || packageName == currentPackage
             if (isRecordingActive && (isAccessibilitySessionActive || matchesCurrentOrUnknown)) {
                 if (context != null && charCounter > 0 && !isCurrentSessionPassword && packageName != currentPackage) {
                     closeSession(context, STATUS_LEFT_FIELD)
@@ -1880,6 +1974,103 @@ object InputHistoryRecordingEngine {
         )
     }
 
+    private fun recordStaleRejectedEventLocked(
+        eventType: String,
+        packageName: String,
+        sourceWindowId: Int,
+        rootWindowId: Int,
+        eventTimeMs: Long,
+        reason: String
+    ) {
+        CaptureDiagnostics.record(
+            CaptureDiagnostics.CaptureDiagnosticEvent(
+                source = CaptureDiagnostics.CaptureSource.ACCESSIBILITY,
+                eventType = eventType,
+                sessionId = currentLifecycleId,
+                timestamp = System.currentTimeMillis(),
+                monotonicTimestampMs = if (eventTimeMs > 0L) eventTimeMs else monotonicEventClockMs(),
+                eventCategory = CaptureDiagnostics.EventCategory.RECONCILIATION,
+                failureCategory = CaptureDiagnostics.FailureCategory.APP_TRANSITION,
+                decisionReason = CaptureDiagnostics.ReasonCode.SESSION_ID_MISMATCH,
+                detail = "pkg=$packageName srcWin=$sourceWindowId rootWin=$rootWindowId gen=${currentTransitionGeneration} stale=true reason=$reason"
+            )
+        )
+    }
+
+    private fun shouldRejectStaleAccessibilityEventLocked(
+        eventType: String,
+        packageName: String,
+        windowId: Int,
+        rootWindowId: Int,
+        eventTimeMs: Long,
+        expectedTransitionGeneration: Long?
+    ): Boolean {
+        val current = activeTransition
+        if (expectedTransitionGeneration != null && expectedTransitionGeneration < currentTransitionGeneration) {
+            recordStaleRejectedEventLocked(eventType, packageName, windowId, rootWindowId, eventTimeMs, "obsolete_transition_gen")
+            return true
+        }
+        if (sourceWindowMismatch(windowId, rootWindowId)) {
+            recordStaleRejectedEventLocked(eventType, packageName, windowId, rootWindowId, eventTimeMs, "source_root_window_mismatch")
+            return true
+        }
+        if (eventTimeMs > 0L && current != null) {
+            if (isRecordingActive && currentPackage.isNotEmpty() && packageName != currentPackage && eventTimeMs < current.eventTimeMs) {
+                recordStaleRejectedEventLocked(eventType, packageName, windowId, rootWindowId, eventTimeMs, "event_before_active_transition")
+                return true
+            }
+            if (windowId != -1 && current.windowId != -1 && windowId != current.windowId && eventTimeMs < current.eventTimeMs) {
+                recordStaleRejectedEventLocked(eventType, packageName, windowId, rootWindowId, eventTimeMs, "window_before_active_transition")
+                return true
+            }
+        }
+        if (eventTimeMs > 0L && isRecordingActive && packageName == currentPackage && lastAcceptedAccessibilityEventTimeMs > 0L && eventTimeMs < lastAcceptedAccessibilityEventTimeMs) {
+            recordStaleRejectedEventLocked(eventType, packageName, windowId, rootWindowId, eventTimeMs, "out_of_order_event_time")
+            return true
+        }
+        return false
+    }
+
+    private fun sourceWindowMismatch(sourceWindowId: Int, rootWindowId: Int): Boolean {
+        return sourceWindowId != -1 && rootWindowId != -1 && sourceWindowId != rootWindowId
+    }
+
+    private fun currentOwnerMatchesLocked(owner: PendingEditOwner): Boolean {
+        return owner.sessionToken == activeSessionToken &&
+            owner.lifecycleId == currentLifecycleId &&
+            owner.packageName == currentPackage &&
+            owner.fieldKey == sessionFieldKey
+    }
+
+    private fun filterOwnedPendingEditsLocked(): List<PendingImeEdit> {
+        if (pendingSuppressedImeEdits.isEmpty()) return emptyList()
+        val matched = ArrayList<PendingImeEdit>(pendingSuppressedImeEdits.size)
+        val rejected = pendingSuppressedImeEdits.filterNot { currentOwnerMatchesLocked(it.owner) }
+        for (entry in pendingSuppressedImeEdits) {
+            if (currentOwnerMatchesLocked(entry.owner)) {
+                matched.add(entry.edit)
+            }
+        }
+        if (rejected.isNotEmpty()) {
+            val sample = rejected.first().owner
+            CaptureDiagnostics.record(
+                CaptureDiagnostics.CaptureDiagnosticEvent(
+                    source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                    eventType = "pending_ime_edit_owner_mismatch",
+                    sessionId = currentLifecycleId,
+                    timestamp = System.currentTimeMillis(),
+                    monotonicTimestampMs = sample.monotonicTimestampMs,
+                    eventCategory = CaptureDiagnostics.EventCategory.RECONCILIATION,
+                    saveOperationId = sample.operationId,
+                    decisionReason = CaptureDiagnostics.ReasonCode.SESSION_ID_MISMATCH,
+                    detail = "dropped=${rejected.size} ownerPkg=${sample.packageName} activePkg=$currentPackage ownerGen=${sample.transitionGeneration} activeGen=${currentTransitionGeneration} stale=true"
+                )
+            )
+            pendingSuppressedImeEdits.removeAll { !currentOwnerMatchesLocked(it.owner) }
+        }
+        return matched
+    }
+
     fun recordSuppressedImeEdit(
         context: Context,
         edit: PendingImeEdit,
@@ -1887,14 +2078,24 @@ object InputHistoryRecordingEngine {
     ) {
         synchronized(engineLock) {
             if (!isRecordingActive || isCurrentSessionPassword) return
-            pendingSuppressedImeEdits.add(edit)
+            val owner = PendingEditOwner(
+                operationId = operationSequenceCounter.incrementAndGet(),
+                lifecycleId = currentLifecycleId,
+                sessionToken = activeSessionToken,
+                fieldKey = sessionFieldKey,
+                packageName = currentPackage,
+                monotonicTimestampMs = monotonicEventClockMs(),
+                transitionGeneration = currentTransitionGeneration
+            )
+            pendingSuppressedImeEdits.add(OwnedPendingImeEdit(edit = edit, owner = owner))
             pendingImeWatchdogJob?.cancel()
             val delayMs = imeWatchdogDelayMs
             if (delayMs <= 0L) {
                 promoteSuppressedImeEditsLocked(context, fallbackFieldText)
                 return
             }
-            val token = activeSessionToken
+            val token = owner.sessionToken
+            val gen = owner.transitionGeneration
             val appContext = context.applicationContext ?: context
             pendingImeWatchdogJob = scope.launch(ioDispatcher) {
                 delay(delayMs)
@@ -1902,6 +2103,7 @@ object InputHistoryRecordingEngine {
                     synchronized(engineLock) {
                         if (isRecordingActive &&
                             activeSessionToken == token &&
+                            currentTransitionGeneration == gen &&
                             pendingSuppressedImeEdits.isNotEmpty()
                         ) {
                             promoteSuppressedImeEditsLocked(appContext, fallbackFieldText)
@@ -1912,9 +2114,28 @@ object InputHistoryRecordingEngine {
         }
     }
 
-    fun flushPendingImeRecovery(context: Context, actualFieldText: String? = null) {
+    fun flushPendingImeRecovery(
+        context: Context,
+        actualFieldText: String? = null,
+        expectedPackage: String? = null
+    ) {
         synchronized(engineLock) {
             if (!isRecordingActive) return
+            val expPkg = expectedPackage?.trim().orEmpty()
+            if (expPkg.isNotEmpty() && currentPackage.isNotEmpty() && currentPackage != "unknown" && expPkg != currentPackage) {
+                CaptureDiagnostics.record(
+                    CaptureDiagnostics.CaptureDiagnosticEvent(
+                        source = CaptureDiagnostics.CaptureSource.RECONCILER,
+                        eventType = "ignored_stale_ime_flush",
+                        sessionId = currentLifecycleId,
+                        timestamp = System.currentTimeMillis(),
+                        eventCategory = CaptureDiagnostics.EventCategory.RECONCILIATION,
+                        decisionReason = CaptureDiagnostics.ReasonCode.SESSION_ID_MISMATCH,
+                        detail = "expectedPkg=$expPkg activePkg=$currentPackage gen=${currentTransitionGeneration} stale=true"
+                    )
+                )
+                return
+            }
             if (pendingSuppressedImeEdits.isNotEmpty()) {
                 promoteSuppressedImeEditsLocked(context, actualFieldText)
             }
@@ -1928,7 +2149,7 @@ object InputHistoryRecordingEngine {
      */
     private fun simulatePendingEditsTextLocked(
         startText: String = getLiveShadowTextLocked(),
-        edits: List<PendingImeEdit> = pendingSuppressedImeEdits
+        edits: List<PendingImeEdit> = filterOwnedPendingEditsLocked()
     ): String {
         val sb = StringBuilder(startText)
         val liveStartLen = sb.length
@@ -2004,9 +2225,10 @@ object InputHistoryRecordingEngine {
         context: Context,
         observedText: String
     ): Boolean {
-        if (pendingSuppressedImeEdits.isEmpty()) return false
+        val ownedEdits = filterOwnedPendingEditsLocked()
+        if (ownedEdits.isEmpty()) return false
         val prevLive = getLiveShadowTextLocked()
-        val simulatedFinal = simulatePendingEditsTextLocked(prevLive, pendingSuppressedImeEdits)
+        val simulatedFinal = simulatePendingEditsTextLocked(prevLive, ownedEdits)
 
         // Case 1: Accessibility snapshot is stale (still shows pre-edit text). Keep queued IME edits intact!
         if (observedText == prevLive) {
@@ -2025,8 +2247,8 @@ object InputHistoryRecordingEngine {
         // If so, replay only the confirmed prefix edits and retain the unconfirmed tail edits (including backspaces).
         var runningText = prevLive
         var matchedPrefixCount = 0
-        for (i in pendingSuppressedImeEdits.indices) {
-            val stepText = simulatePendingEditsTextLocked(prevLive, pendingSuppressedImeEdits.subList(0, i + 1))
+        for (i in ownedEdits.indices) {
+            val stepText = simulatePendingEditsTextLocked(prevLive, ownedEdits.subList(0, i + 1))
             if (stepText == observedText) {
                 matchedPrefixCount = i + 1
                 runningText = stepText
@@ -2057,10 +2279,13 @@ object InputHistoryRecordingEngine {
         actualFieldText: String? = null,
         keepAccessibilityConfirmed: Boolean = false
     ): Boolean {
-        if (pendingSuppressedImeEdits.isEmpty()) return false
+        val edits = filterOwnedPendingEditsLocked()
+        if (edits.isEmpty()) {
+            pendingSuppressedImeEdits.clear()
+            return false
+        }
         pendingImeWatchdogJob?.cancel()
         pendingImeWatchdogJob = null
-        val edits = ArrayList(pendingSuppressedImeEdits)
         pendingSuppressedImeEdits.clear()
 
         if (!keepAccessibilityConfirmed) {
@@ -2114,8 +2339,25 @@ object InputHistoryRecordingEngine {
         return true
     }
 
-    fun onAccessibilityWindowChangedWithoutEditableFocus(context: Context, packageName: String) {
+    fun onAccessibilityWindowChangedWithoutEditableFocus(
+        context: Context,
+        packageName: String,
+        eventTimeMs: Long = 0L,
+        rootWindowId: Int = -1,
+        expectedTransitionGeneration: Long? = null
+    ) {
         synchronized(engineLock) {
+            if (shouldRejectStaleAccessibilityEventLocked(
+                    eventType = "window_left_without_focus_rejected_stale",
+                    packageName = packageName,
+                    windowId = -1,
+                    rootWindowId = rootWindowId,
+                    eventTimeMs = eventTimeMs,
+                    expectedTransitionGeneration = expectedTransitionGeneration
+                )
+            ) {
+                return
+            }
             if (isRecordingActive && pendingSuppressedImeEdits.isNotEmpty()) {
                 promoteSuppressedImeEditsLocked(context)
             }
@@ -2195,7 +2437,10 @@ object InputHistoryRecordingEngine {
         fieldIdentityStatus: CaptureDiagnostics.FieldIdentityStatus? = null,
         detectionSource: CaptureDiagnostics.ContextDetectionSource? = null,
         recipientContext: RecipientContext = RecipientContext.UNKNOWN,
-        windowId: Int = -1
+        windowId: Int = -1,
+        eventTimeMs: Long = 0L,
+        rootWindowId: Int = -1,
+        expectedTransitionGeneration: Long? = null
     ) {
         if (isPassword || isSensitive || isIncognitoImeActive) {
             onAccessibilityBlockedOrSensitive(context, packageName, "focus_sensitive")
@@ -2207,10 +2452,27 @@ object InputHistoryRecordingEngine {
         }
 
         val now = System.currentTimeMillis()
+        val effectiveEventTime = if (eventTimeMs > 0L) eventTimeMs else monotonicEventClockMs()
         recentPackageRing.recordPackage(packageName, now)
         val compositeKey = "(null,$packageName,$fieldKey)"
 
         synchronized(engineLock) {
+            if (shouldRejectStaleAccessibilityEventLocked(
+                    eventType = "focus_rejected_stale",
+                    packageName = packageName,
+                    windowId = windowId,
+                    rootWindowId = rootWindowId,
+                    eventTimeMs = eventTimeMs,
+                    expectedTransitionGeneration = expectedTransitionGeneration
+                )
+            ) {
+                return
+            }
+
+            if (isRecordingActive && isCurrentSessionPassword && currentPackage == packageName) {
+                return
+            }
+
             val isConversationSwitch = isRecordingActive &&
                 !isCurrentSessionPassword &&
                 currentPackage == packageName &&
@@ -2235,6 +2497,13 @@ object InputHistoryRecordingEngine {
                 currentAccessibilityFieldKey = fieldKey
                 lastAccessibilityStartAtMs = now
                 lastObservedAccessibilityText = currentText
+                if (effectiveEventTime > 0L) {
+                    lastAcceptedAccessibilityEventTimeMs = maxOf(lastAcceptedAccessibilityEventTimeMs, effectiveEventTime)
+                }
+                if (windowId != -1) {
+                    currentWindowId = windowId
+                    activeTransition = activeTransition?.copy(windowId = windowId)
+                }
                 isSessionPaused = false
                 liveState = LiveState.ACTIVE
                 updateAccessibilityContextLocked(
@@ -2313,7 +2582,8 @@ object InputHistoryRecordingEngine {
                 fieldIdentityStatus = fieldIdentityStatus,
                 detectionSource = detectionSource,
                 recipientContext = recipientContext,
-                windowId = windowId
+                windowId = windowId,
+                eventTimeMs = effectiveEventTime
             )
         }
     }
@@ -2340,7 +2610,10 @@ object InputHistoryRecordingEngine {
         fieldIdentityStatus: CaptureDiagnostics.FieldIdentityStatus? = null,
         detectionSource: CaptureDiagnostics.ContextDetectionSource? = null,
         recipientContext: RecipientContext = RecipientContext.UNKNOWN,
-        windowId: Int = -1
+        windowId: Int = -1,
+        eventTimeMs: Long = 0L,
+        rootWindowId: Int = -1,
+        expectedTransitionGeneration: Long? = null
     ) {
         if (isPassword || isSensitive || isIncognitoImeActive) {
             onAccessibilityBlockedOrSensitive(context, packageName, "text_sensitive")
@@ -2352,10 +2625,27 @@ object InputHistoryRecordingEngine {
         }
 
         val now = System.currentTimeMillis()
+        val effectiveEventTime = if (eventTimeMs > 0L) eventTimeMs else monotonicEventClockMs()
         recentPackageRing.recordPackage(packageName, now)
         val compositeKey = "(null,$packageName,$fieldKey)"
 
         synchronized(engineLock) {
+            if (shouldRejectStaleAccessibilityEventLocked(
+                    eventType = "text_changed_rejected_stale",
+                    packageName = packageName,
+                    windowId = windowId,
+                    rootWindowId = rootWindowId,
+                    eventTimeMs = eventTimeMs,
+                    expectedTransitionGeneration = expectedTransitionGeneration
+                )
+            ) {
+                return
+            }
+
+            if (isRecordingActive && isCurrentSessionPassword && currentPackage == packageName) {
+                return
+            }
+
             val isConversationSwitch = isRecordingActive &&
                 !isCurrentSessionPassword &&
                 currentPackage == packageName &&
@@ -2409,7 +2699,8 @@ object InputHistoryRecordingEngine {
                     fieldIdentityStatus = fieldIdentityStatus,
                     detectionSource = detectionSource,
                     recipientContext = recipientContext,
-                    windowId = windowId
+                    windowId = windowId,
+                    eventTimeMs = effectiveEventTime
                 )
             } else {
                 currentAccessibilityFieldKey = fieldKey
@@ -2434,6 +2725,9 @@ object InputHistoryRecordingEngine {
             accessibilityConfirmedForSession = true
             isAccessibilityFieldUnexposed = false
             lastAccessibilityStartAtMs = maxOf(lastAccessibilityStartAtMs, now)
+            if (effectiveEventTime > 0L) {
+                lastAcceptedAccessibilityEventTimeMs = maxOf(lastAcceptedAccessibilityEventTimeMs, effectiveEventTime)
+            }
             lastObservedAccessibilityText = newText
             isSessionPaused = false
             liveState = LiveState.ACTIVE
@@ -2704,7 +2998,8 @@ object InputHistoryRecordingEngine {
         fieldIdentityStatus: CaptureDiagnostics.FieldIdentityStatus? = null,
         detectionSource: CaptureDiagnostics.ContextDetectionSource? = null,
         recipientContext: RecipientContext = RecipientContext.UNKNOWN,
-        windowId: Int = -1
+        windowId: Int = -1,
+        eventTimeMs: Long = 0L
     ) {
         val compositeKey = "(null,$packageName,$fieldKey)"
         val cachedLifecycle = fieldLifecycleCache[compositeKey]
@@ -2795,6 +3090,19 @@ object InputHistoryRecordingEngine {
         )
 
         activeSessionToken++
+        val newGen = transitionGenerationCounter.incrementAndGet()
+        val transitionTs = if (eventTimeMs > 0L) eventTimeMs else monotonicEventClockMs()
+        activeTransition = ActiveTransition(
+            generation = newGen,
+            packageName = packageName,
+            windowId = windowId,
+            fieldKey = compositeKey,
+            lifecycleId = currentLifecycleId,
+            eventTimeMs = transitionTs
+        )
+        if (transitionTs > 0L) {
+            lastAcceptedAccessibilityEventTimeMs = maxOf(lastAcceptedAccessibilityEventTimeMs, transitionTs)
+        }
         lastVersionAt = now
         lastVersionText = initialFieldText
         currentCheckpointRowId = rowIdToUse
@@ -3289,7 +3597,14 @@ object InputHistoryRecordingEngine {
     fun onKeystroke(text: String, context: Context? = null) {
         synchronized(engineLock) {
             if (!isRecordingActive || text.isEmpty()) return
-            cancelPendingEmpty()
+            // If the field had already cleared (PENDING_EMPTY) and the user immediately starts
+            // typing the next message within the 300ms empty-check window, finalize the cleared
+            // message first so the two messages are never merged or lost.
+            if (liveState == LiveState.PENDING_EMPTY && charCounter > 0 && context != null) {
+                triggerPendingEmptyCheck(context)
+            } else {
+                cancelPendingEmpty()
+            }
 
             lastKeystrokeTimestamp = System.currentTimeMillis()
             lastActionWasSubmit = false
@@ -3946,6 +4261,9 @@ object InputHistoryRecordingEngine {
             val currentLength = (textBefore?.length ?: 0) + (textAfter?.length ?: 0)
 
             if (textUnavailable) {
+                if (isCurrentSessionPassword) {
+                    flushPendingVersion(context)
+                }
                 saveCheckpoint(context, STATUS_DRAFT)
                 CaptureDiagnostics.record(
                     CaptureDiagnostics.CaptureDiagnosticEvent(
@@ -3963,6 +4281,9 @@ object InputHistoryRecordingEngine {
                 cancelPendingEmpty()
                 closeSession(context, STATUS_SENT, finalizationReason = "submit_action_cleared_field")
             } else if (emptyCheckDelayMs <= 0L) {
+                if (isCurrentSessionPassword) {
+                    flushPendingVersion(context)
+                }
                 saveCheckpoint(context, STATUS_DRAFT)
                 if (inputConnection != null) {
                     cancelPendingEmpty()
@@ -3970,6 +4291,9 @@ object InputHistoryRecordingEngine {
                 }
             } else {
                 val token = activeSessionToken
+                if (isCurrentSessionPassword) {
+                    flushPendingVersion(context)
+                }
                 saveCheckpoint(context, STATUS_DRAFT)
                 pendingEmptyJob?.cancel()
                 pendingEmptyJob = scope.launch(ioDispatcher) {
@@ -4157,6 +4481,7 @@ object InputHistoryRecordingEngine {
         var dupChecked = sessionWithResolvedLifecycle
         var persistedRowId = sessionWithResolvedLifecycle.id
         var persistedStartTs = sessionWithResolvedLifecycle.start_timestamp
+        var persistedLifecycleId = sessionWithResolvedLifecycle.lifecycle_id
 
         db.runInTransaction {
             dupChecked = checkAndAssignDuplicateGroup(db, sessionWithResolvedLifecycle)
@@ -4166,7 +4491,27 @@ object InputHistoryRecordingEngine {
 
             if (dupChecked.lifecycle_id != "legacy") {
                 val existing = dao.getSessionsByLifecycleId(dupChecked.lifecycle_id)
-                if (existing.isNotEmpty()) {
+                val hasConflictingTerminal = dupChecked.id == 0L &&
+                    dupChecked.record_kind != RECORD_KIND_CHECKPOINT &&
+                    existing.any {
+                        it.record_kind == RECORD_KIND_TERMINAL &&
+                            it.status in setOf(
+                                STATUS_CLEARED_UNKNOWN,
+                                STATUS_SEND_FAILED_SUSPECTED,
+                                STATUS_SENT,
+                                STATUS_SUBMITTED_QUERY
+                            ) &&
+                            it.final_text != dupChecked.final_text
+                    }
+                if (hasConflictingTerminal) {
+                    // Never overwrite an already-finalized message with a different message
+                    // just because a retry-window lifecycle_id was reused.
+                    val freshLifecycle = java.util.UUID.randomUUID().toString()
+                    persistedLifecycleId = freshLifecycle
+                    persistedRowId = dao.insertSession(
+                        dupChecked.copy(id = 0L, lifecycle_id = freshLifecycle)
+                    )
+                } else if (existing.isNotEmpty()) {
                     val canonical = existing.firstOrNull { it.id == dupChecked.id } ?: existing.first()
                     val redundants = existing.filter { it.id != canonical.id }
                     if (redundants.isNotEmpty()) {
@@ -4291,13 +4636,13 @@ object InputHistoryRecordingEngine {
             val existingCached = fieldLifecycleCache[sessionKey]
             val allowCacheUpdate = isStillCurrentToken ||
                 existingCached == null ||
-                existingCached.lifecycleId == dupChecked.lifecycle_id ||
+                existingCached.lifecycleId == persistedLifecycleId ||
                 (capturedSeq > 0L && capturedSeq > existingCached.monotonicSequence) ||
                 (capturedSeq == 0L && existingCached.monotonicSequence == 0L && dupChecked.end_timestamp > existingCached.updatedAt)
             if (allowCacheUpdate) {
                 recordFieldLifecycleCacheLocked(
                     key = sessionKey,
-                    lifecycleId = dupChecked.lifecycle_id,
+                    lifecycleId = persistedLifecycleId,
                     rowId = persistedRowId,
                     startTimestamp = persistedStartTs,
                     lastText = dupChecked.final_text,
@@ -4672,6 +5017,20 @@ object InputHistoryRecordingEngine {
         }
     }
 
+    const val SAME_APP_DUPLICATE_WINDOW_MS = 5 * 60 * 1000L
+    const val RAPID_ANYWHERE_DUPLICATE_WINDOW_MS = 5_000L
+
+    private fun isWithinRapidAnywhereWindow(candidate: InputHistorySession, target: InputHistorySession): Boolean {
+        val targetStart = target.start_timestamp
+        val targetEnd = target.end_timestamp
+        val candStart = candidate.start_timestamp
+        val candEnd = candidate.end_timestamp
+        return kotlin.math.abs(targetStart - candStart) <= RAPID_ANYWHERE_DUPLICATE_WINDOW_MS ||
+            kotlin.math.abs(targetStart - candEnd) <= RAPID_ANYWHERE_DUPLICATE_WINDOW_MS ||
+            kotlin.math.abs(targetEnd - candStart) <= RAPID_ANYWHERE_DUPLICATE_WINDOW_MS ||
+            kotlin.math.abs(targetEnd - candEnd) <= RAPID_ANYWHERE_DUPLICATE_WINDOW_MS
+    }
+
     fun checkAndAssignDuplicateGroup(
         db: InputHistoryDatabase?,
         session: InputHistorySession
@@ -4685,8 +5044,21 @@ object InputHistoryRecordingEngine {
         val normNew = normalizeForCompare(session.final_text)
         if (normNew.isEmpty()) return session
 
-        val minTimestamp = session.start_timestamp - 5 * 60 * 1000L
+        val minTimestamp = session.start_timestamp - SAME_APP_DUPLICATE_WINDOW_MS
+        val rapidMinTimestamp = minOf(session.start_timestamp, session.end_timestamp) - RAPID_ANYWHERE_DUPLICATE_WINDOW_MS
+        val rapidMaxTimestamp = maxOf(session.start_timestamp, session.end_timestamp) + RAPID_ANYWHERE_DUPLICATE_WINDOW_MS
         val matches = ArrayList<InputHistorySession>()
+        val seenIds = HashSet<Long>()
+
+        fun addMatchIfUnique(candidate: InputHistorySession) {
+            if (candidate.id != 0L) {
+                if (seenIds.add(candidate.id)) {
+                    matches.add(candidate)
+                }
+            } else if (matches.none { it === candidate }) {
+                matches.add(candidate)
+            }
+        }
 
         if (db != null) {
             val candidates = db.inputHistoryDao().findPotentialDuplicates(
@@ -4696,20 +5068,37 @@ object InputHistoryRecordingEngine {
                 minTimestamp = minTimestamp
             )
             for (c in candidates) {
-                if (normalizeForCompare(c.final_text) == normNew) {
-                    matches.add(c)
+                if (!c.is_password_entry && normalizeForCompare(c.final_text) == normNew) {
+                    addMatchIfUnique(c)
+                }
+            }
+
+            val rapidCandidates = db.inputHistoryDao().findRapidDuplicatesAnywhere(
+                lifecycleId = session.lifecycle_id,
+                minTimestamp = rapidMinTimestamp,
+                maxTimestamp = rapidMaxTimestamp
+            )
+            for (c in rapidCandidates) {
+                if (!c.is_password_entry &&
+                    normalizeForCompare(c.final_text) == normNew &&
+                    isWithinRapidAnywhereWindow(c, session)
+                ) {
+                    addMatchIfUnique(c)
                 }
             }
         } else if (isTestMode) {
             for (c in testCommittedSessions) {
-                if (c.app_package == session.app_package &&
+                if (c.is_password_entry || c.lifecycle_id == session.lifecycle_id) continue
+                if (c.record_kind !in setOf(RECORD_KIND_VERSION, RECORD_KIND_SNAPSHOT, RECORD_KIND_TERMINAL)) continue
+                if (normalizeForCompare(c.final_text) != normNew) continue
+
+                val isSameAppMatch = c.app_package == session.app_package &&
                     c.user_id == session.user_id &&
-                    c.lifecycle_id != session.lifecycle_id &&
-                    c.start_timestamp >= minTimestamp &&
-                    c.record_kind in setOf(RECORD_KIND_VERSION, RECORD_KIND_SNAPSHOT, RECORD_KIND_TERMINAL) &&
-                    normalizeForCompare(c.final_text) == normNew
-                ) {
-                    matches.add(c)
+                    c.start_timestamp >= minTimestamp
+                val isRapidAnywhereMatch = isWithinRapidAnywhereWindow(c, session)
+
+                if (isSameAppMatch || isRapidAnywhereMatch) {
+                    addMatchIfUnique(c)
                 }
             }
         }
@@ -5183,8 +5572,15 @@ object InputHistoryRecordingEngine {
             // Reset session state for subsequent input in the same field.
             // Always bump activeSessionToken so pending async DB callbacks for the closed session cannot mutate the next lifecycle.
             activeSessionToken++
-            // Preserve currentLifecycleId ONLY for CLEARED_UNKNOWN / SEND_FAILED_SUSPECTED 30s exact-retry chaining.
-            if (finalStatus != STATUS_CLEARED_UNKNOWN && finalStatus != STATUS_SEND_FAILED_SUSPECTED) {
+            // Always rotate lifecycle_id when a field clears in place (e.g., in-app Send button
+            // on chat apps without an IME Send action) so consecutive messages each get their own
+            // Room row instead of overwriting the previous message. Keep retry-window lifecycle
+            // chaining only when explicitly closing via non-in-place paths.
+            val isInPlaceFieldClear = finalizationReason == "field_cleared_without_submit_evidence" ||
+                finalizationReason == "pending_empty_check"
+            if (isInPlaceFieldClear ||
+                (finalStatus != STATUS_CLEARED_UNKNOWN && finalStatus != STATUS_SEND_FAILED_SUSPECTED)
+            ) {
                 currentLifecycleId = java.util.UUID.randomUUID().toString()
             }
             charCounter = 0
@@ -5620,6 +6016,16 @@ object InputHistoryRecordingEngine {
             pendingImeWatchdogJob?.cancel()
             pendingImeWatchdogJob = null
             activeSessionToken++
+            activeTransition = null
+            lastAcceptedAccessibilityEventTimeMs = 0L
+            monotonicEventClockMs = {
+                try {
+                    val uptime = android.os.SystemClock.uptimeMillis()
+                    if (uptime > 0L) uptime else System.nanoTime() / 1_000_000L
+                } catch (_: Throwable) {
+                    System.nanoTime() / 1_000_000L
+                }
+            }
             hasCompactedOnStartup = false
         }
         dbWriteInterceptor = null
