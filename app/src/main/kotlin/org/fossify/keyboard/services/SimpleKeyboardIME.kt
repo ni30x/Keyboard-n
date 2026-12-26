@@ -165,6 +165,8 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         const val KEYBOARD_NUMBERS = 3
         const val KEYBOARD_PHONE = 4
         const val KEYBOARD_SYMBOLS_ALT = 5
+
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 
     private var keyboard: MyKeyboard? = null
@@ -392,7 +394,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         }
         activeInputPackage = nextPkg
         val inputType = attribute?.inputType ?: TYPE_CLASS_TEXT
-        Log.d("IME_DEBUG", "onStartInput pkg=$pkg inputType=$inputType restarting=$restarting")
+        if (BuildConfig.DEBUG) {
+            Log.d("IME_DEBUG", "onStartInput pkg=$pkg inputType=$inputType restarting=$restarting")
+        }
         SuggestionEngine.onStartSession(pkg, inputType)
         val ic = currentInputConnection
         var initialCursorPos: Int? = null
@@ -460,7 +464,14 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         updateToolbarState()
         inputTypeClass = inputType and TYPE_MASK_CLASS
         inputTypeClassVariation = inputType and TYPE_MASK_VARIATION
-        enterKeyType = (attribute?.imeOptions ?: 0) and (IME_MASK_ACTION or IME_FLAG_NO_ENTER_ACTION)
+        val rawImeOptions = attribute?.imeOptions ?: 0
+        val actionId = rawImeOptions and IME_MASK_ACTION
+        enterKeyType = if (actionId == EditorInfo.IME_ACTION_SEARCH || (rawImeOptions and IME_FLAG_NO_ENTER_ACTION) == 0) {
+            actionId
+        } else {
+            IME_ACTION_NONE
+        }
+        keyboardView?.closeEmojiSearchMode(reopenPalette = false)
         keyboard = createNewKeyboard()
         keyboardView?.setKeyboard(keyboard!!)
         if (attribute != null) {
@@ -654,6 +665,38 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             collapseQuickActions()
         }
 
+        if (keyboardView?.isEmojiSearchMode == true) {
+            when (code) {
+                MyKeyboard.KEYCODE_DELETE -> {
+                    keyboardView?.deleteEmojiSearchChar()
+                    return
+                }
+                MyKeyboard.KEYCODE_ENTER -> {
+                    keyboardView?.commitFirstEmojiSearchResult()
+                    keyboardView?.closeEmojiSearchMode(reopenPalette = false)
+                    return
+                }
+                MyKeyboard.KEYCODE_EMOJI_OR_LANGUAGE, MyKeyboard.KEYCODE_POPUP_EMOJI -> {
+                    keyboardView?.closeEmojiSearchMode(reopenPalette = true)
+                    return
+                }
+                MyKeyboard.KEYCODE_SHIFT,
+                MyKeyboard.KEYCODE_MODE_CHANGE,
+                MyKeyboard.KEYCODE_SYMBOLS_MODE_CHANGE,
+                MyKeyboard.KEYCODE_POPUP_SETTINGS -> {
+                    // Let keyboard mode/shift/settings keys operate normally
+                }
+                else -> if (code >= 32) {
+                    var ch = code.toChar()
+                    if (Character.isLetter(ch) && keyboard?.mShiftState != ShiftState.OFF) {
+                        ch = Character.toUpperCase(ch)
+                    }
+                    keyboardView?.appendEmojiSearchChar(ch)
+                    return
+                }
+            }
+        }
+
         when (code) {
             MyKeyboard.KEYCODE_DELETE -> {
                 keyboardView?.hideClipboardPasteChip()
@@ -745,7 +788,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     }
                 } else {
                     val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
-                    val lastWord = textBefore?.split("\\s+".toRegex())?.lastOrNull() ?: ""
+                    val lastWord = textBefore?.split(WHITESPACE_REGEX)?.lastOrNull() ?: ""
                     if (lastWord.isNotEmpty()) {
                         SuggestionEngine.getNextWordPredictionsAsync(lastWord, null) { nextWords ->
                             binding.root.post {
@@ -823,8 +866,8 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 }
 
                 val keyboardXML = if (keyboardMode == KEYBOARD_SYMBOLS || keyboardMode == KEYBOARD_SYMBOLS_SHIFT) {
-                    keyboardMode = KEYBOARD_NUMBERS
-                    R.xml.keys_numbers
+                    keyboardMode = KEYBOARD_SYMBOLS_ALT
+                    R.xml.keys_symbols_alt
                 } else {
                     keyboardMode = KEYBOARD_SYMBOLS
                     R.xml.keys_symbols
@@ -909,7 +952,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
                 // If the keyboard is set to symbols and the user presses space, switch back to the letters keyboard.
                 if (keyboardMode != KEYBOARD_LETTERS && inputTypeClass == TYPE_CLASS_TEXT && code == MyKeyboard.KEYCODE_SPACE) {
-                    Log.d("IME_DEBUG", "Space pressed in symbol mode")
+                    if (BuildConfig.DEBUG) {
+                        Log.d("IME_DEBUG", "Space pressed in symbol mode")
+                    }
                     keyboardView?.hideClipboardPasteChip()
                     if (composingWord.isNotEmpty()) {
                         handleSpaceAutoCorrection(inputConnection)
@@ -925,7 +970,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                         }
                         lastAutocorrect = null
                         val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
-                        val lastWord = textBefore?.split("\\s+".toRegex())?.lastOrNull() ?: ""
+                        val lastWord = textBefore?.split(WHITESPACE_REGEX)?.lastOrNull() ?: ""
                         if (lastWord.isNotEmpty()) {
                             SuggestionEngine.getNextWordPredictionsAsync(lastWord, null) { nextWords ->
                                 binding.root.post {
@@ -946,7 +991,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     return
                 } else {
                     if (code == MyKeyboard.KEYCODE_SPACE) {
-                        Log.d("IME_DEBUG", "Space pressed, composingLen=${composingWord.length}")
+                        if (BuildConfig.DEBUG) {
+                            Log.d("IME_DEBUG", "Space pressed, composingLen=${composingWord.length}")
+                        }
                         keyboardView?.hideClipboardPasteChip()
                         if (composingWord.isNotEmpty()) {
                             handleSpaceAutoCorrection(inputConnection)
@@ -992,7 +1039,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                                 }
                             }
                             val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
-                            val lastWord = textBefore?.split("\\s+".toRegex())?.lastOrNull() ?: ""
+                            val lastWord = textBefore?.split(WHITESPACE_REGEX)?.lastOrNull() ?: ""
                             if (lastWord.isNotEmpty()) {
                                 SuggestionEngine.getNextWordPredictionsAsync(lastWord, null) { nextWords ->
                                     binding.root.post {
@@ -1016,9 +1063,13 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                         collapseQuickActions()
                         composingWord.append(codeChar)
                         val query = composingWord.toString()
-                        Log.d("IME_DEBUG", "Letter typed, composingLen=${query.length}")
+                        if (BuildConfig.DEBUG) {
+                            Log.d("IME_DEBUG", "Letter typed, composingLen=${query.length}")
+                        }
                         SuggestionEngine.getSuggestionsAsync(query, lastCommittedWord.ifEmpty { null }) { suggestions ->
-                            Log.d("IME_DEBUG", "Suggestions received: queryLen=${query.length} count=${suggestions.size}")
+                            if (BuildConfig.DEBUG) {
+                                Log.d("IME_DEBUG", "Suggestions received: queryLen=${query.length} count=${suggestions.size}")
+                            }
                             binding.root.post { showSuggestions(suggestions) }
                         }
                     } else {
@@ -1332,8 +1383,8 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     private fun createNewKeyboard(): MyKeyboard {
         val keyboardXml = when (inputTypeClass) {
             TYPE_CLASS_NUMBER -> {
-                keyboardMode = KEYBOARD_NUMBERS
-                R.xml.keys_numbers
+                keyboardMode = KEYBOARD_SYMBOLS_ALT
+                R.xml.keys_symbols_alt
             }
 
             TYPE_CLASS_PHONE -> {
@@ -1543,6 +1594,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             ViewCompat.setOnApplyWindowInsetsListener(binding.keyboardHolder) { view, insets ->
                 val system = insets.getInsetsIgnoringVisibility(Type.systemBars())
                 binding.keyboardHolder.updatePadding(bottom = system.bottom)
+                keyboardView?.setBottomSystemInset(system.bottom)
                 insets
             }
         }
@@ -1605,6 +1657,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             binding.toolbarQuickActionsHolder.beGone()
             binding.wordSuggestionsHolder.beVisible()
         }
+        keyboardView?.syncToolbarSlotDistribution()
     }
 
     private fun onSuggestionClicked(index: Int) {
@@ -1657,7 +1710,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
     private fun handleSpaceAutoCorrection(inputConnection: InputConnection) {
         val word = composingWord.toString()
-        Log.d("IME_DEBUG", "handleSpaceAutoCorrection called: wordLen=${word.length}")
+        if (BuildConfig.DEBUG) {
+            Log.d("IME_DEBUG", "handleSpaceAutoCorrection called: wordLen=${word.length}")
+        }
         if (word.isEmpty()) return
 
         val correction = try {
@@ -1669,7 +1724,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
         val committed = try {
             if (correction != null && correction != word) {
-                Log.d("IME_DEBUG", "Applying autocorrect: wordLen=${word.length} correctionLen=${correction.length}")
+                if (BuildConfig.DEBUG) {
+                    Log.d("IME_DEBUG", "Applying autocorrect: wordLen=${word.length} correctionLen=${correction.length}")
+                }
                 lastAutocorrect = AutocorrectRecord(word, correction, System.currentTimeMillis())
                 val lengthToDelete = word.length
                 var deletedOk = false
@@ -1692,7 +1749,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 SuggestionEngine.learnWord(this, correction)
                 correction
             } else {
-                Log.d("IME_DEBUG", "No autocorrect applied: wordLen=${word.length}")
+                if (BuildConfig.DEBUG) {
+                    Log.d("IME_DEBUG", "No autocorrect applied: wordLen=${word.length}")
+                }
                 lastAutocorrect = null
                 val committed = inputConnection.commitText(" ", 1)
                 if (committed) {
@@ -1723,7 +1782,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         // Fetch next word predictions safely
         try {
             SuggestionEngine.getNextWordPredictionsAsync(committed, null) { nextWords ->
-                Log.d("IME_DEBUG", "Next word predictions: wordLen=${committed.length} count=${nextWords.size}")
+                if (BuildConfig.DEBUG) {
+                    Log.d("IME_DEBUG", "Next word predictions: wordLen=${committed.length} count=${nextWords.size}")
+                }
                 binding.root.post {
                     if (nextWords.isNotEmpty()) {
                         showSuggestions(nextWords)
@@ -1738,7 +1799,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     }
 
     private fun showSuggestions(suggestions: List<String>) {
-        Log.d("IME_DEBUG", "showSuggestions called: count=${suggestions.size}")
+        if (BuildConfig.DEBUG) {
+            Log.d("IME_DEBUG", "showSuggestions called: count=${suggestions.size}")
+        }
         PredictiveTouchTargetEngine.updateComposingPrefix(composingWord.toString())
         if (suggestions.isEmpty() || suggestions.all { it.isEmpty() }) {
             hideSuggestions()
@@ -1766,6 +1829,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             binding.toolbarQuickActionsHolder.beGone()
             binding.toolbarExpandButton.setImageResource(R.drawable.ic_chevron_right_vector)
             binding.toolbarExpandButton.contentDescription = getString(R.string.expand_actions)
+            keyboardView?.syncToolbarSlotDistribution()
         }
     }
 
@@ -1786,6 +1850,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 binding.toolbarQuickActionsHolder.beVisible()
                 binding.toolbarExpandButton.setImageResource(R.drawable.ic_chevron_right_vector)
                 binding.toolbarExpandButton.contentDescription = getString(R.string.expand_actions)
+                keyboardView?.syncToolbarSlotDistribution()
             }
         }
     }
@@ -1811,6 +1876,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
     override fun onFinishInput() {
         super.onFinishInput()
+        keyboardView?.closeEmojiSearchMode(reopenPalette = false)
         shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
         val finishedPkg = activeInputPackage
         val matchesActivePkg = finishedPkg.isNullOrEmpty() || finishedPkg == InputHistoryRecordingEngine.currentPackage
@@ -1837,6 +1903,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
     override fun onWindowHidden() {
         super.onWindowHidden()
+        keyboardView?.closeEmojiSearchMode(reopenPalette = false)
         shadowDriftHandler.removeCallbacks(shadowDriftRunnable)
         InputHistoryRecordingEngine.flushPendingImeRecovery(
             context = this,

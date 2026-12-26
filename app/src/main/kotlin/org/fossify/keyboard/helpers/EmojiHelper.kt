@@ -5,7 +5,8 @@ import org.fossify.keyboard.R
 import org.json.JSONObject
 import java.io.InputStream
 
-private var cachedEmojiData: MutableList<EmojiData>? = null
+private val emojiCacheLock = Any()
+private var cachedEmojiData: List<EmojiData>? = null
 val cachedVNTelexData: HashMap<String, String> = HashMap()
 
 /**
@@ -16,56 +17,63 @@ val cachedVNTelexData: HashMap<String, String> = HashMap()
  * @param path The path to the asset file.
  */
 fun parseRawEmojiSpecsFile(context: Context, path: String): MutableList<EmojiData> {
-    if (cachedEmojiData != null) {
-        return cachedEmojiData!!
-    }
-
-    val emojis = mutableListOf<EmojiData>()
-    var emojiEditorList: MutableList<String>? = null
-    var category: String? = null
-
-    fun commitEmojiEditorList() {
-        emojiEditorList?.let {
-            // add only the base emoji for now, ignore the variations
-            val base = it.first()
-            val variants = it.drop(1)
-            emojis.add(EmojiData(category ?: "none", base, variants))
+    synchronized(emojiCacheLock) {
+        val cached = cachedEmojiData
+        if (cached != null) {
+            return cached.toMutableList()
         }
-        emojiEditorList = null
-    }
 
-    context.assets.open(path).bufferedReader().useLines { lines ->
-        for (line in lines) {
-            if (line.startsWith("#")) {
-                // Comment line
-            } else if (line.startsWith("[")) {
-                commitEmojiEditorList()
-                category = line.replace("[", "").replace("]", "")
-            } else if (line.trim().isEmpty()) {
-                // Empty line
-                continue
-            } else {
-                if (!line.startsWith("\t")) {
-                    commitEmojiEditorList()
-                }
+        val emojis = mutableListOf<EmojiData>()
+        var emojiEditorList: MutableList<String>? = null
+        var category: String? = null
 
-                // Assume it is a data line
-                val data = line.split(";")
-                if (data.size == 3) {
-                    val emoji = data[0].trim()
-                    if (emojiEditorList != null) {
-                        emojiEditorList!!.add(emoji)
+        fun commitEmojiEditorList() {
+            emojiEditorList?.let {
+                // add only the base emoji for now, ignore the variations
+                val base = it.first()
+                val variants = it.drop(1)
+                emojis.add(EmojiData(category ?: "none", base, variants))
+            }
+            emojiEditorList = null
+        }
+
+        try {
+            context.assets.open(path).bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    if (line.startsWith("#")) {
+                        // Comment line
+                    } else if (line.startsWith("[")) {
+                        commitEmojiEditorList()
+                        category = line.replace("[", "").replace("]", "")
+                    } else if (line.trim().isEmpty()) {
+                        // Empty line
+                        continue
                     } else {
-                        emojiEditorList = mutableListOf(emoji)
+                        if (!line.startsWith("\t")) {
+                            commitEmojiEditorList()
+                        }
+
+                        // Assume it is a data line
+                        val data = line.split(";")
+                        if (data.size == 3) {
+                            val emoji = data[0].trim()
+                            if (emojiEditorList != null) {
+                                emojiEditorList?.add(emoji)
+                            } else {
+                                emojiEditorList = mutableListOf(emoji)
+                            }
+                        }
                     }
                 }
+                commitEmojiEditorList()
             }
+        } catch (_: Exception) {
+            return mutableListOf()
         }
-        commitEmojiEditorList()
-    }
 
-    cachedEmojiData = emojis
-    return emojis
+        cachedEmojiData = emojis.toList()
+        return emojis
+    }
 }
 
 fun parseRawJsonSpecsFile(context: Context, path: String): HashMap<String, String> {
@@ -124,3 +132,116 @@ fun getCategoryTitleRes(category: String) =
         "flags" -> R.string.flags
         else -> R.string.recently_used
     }
+
+private val emojiSearchNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+private val EMOJI_SEARCH_SYNONYMS: Map<String, List<String>> = mapOf(
+    "happy" to listOf("grin", "smile", "joy", "cheer"),
+    "laugh" to listOf("joy", "rolling", "grin", "smile"),
+    "lol" to listOf("joy", "rolling", "laugh"),
+    "love" to listOf("heart", "kiss", "affection", "hearts"),
+    "heart" to listOf("heart", "love"),
+    "sad" to listOf("cry", "tear", "frown", "pensive", "disappointed"),
+    "cry" to listOf("tear", "sob", "loudly"),
+    "angry" to listOf("anger", "pout", "rage", "steam", "mad"),
+    "mad" to listOf("anger", "pout", "rage"),
+    "cool" to listOf("sunglasses", "smiling"),
+    "fire" to listOf("fire", "flame"),
+    "lit" to listOf("fire"),
+    "ok" to listOf("ok hand", "thumbs up", "check"),
+    "yes" to listOf("thumbs up", "check", "ok"),
+    "no" to listOf("thumbs down", "cross", "prohibited"),
+    "like" to listOf("thumbs up", "heart"),
+    "clap" to listOf("clapping"),
+    "pray" to listOf("folded hands"),
+    "thanks" to listOf("folded hands"),
+    "party" to listOf("partying", "popper", "confetti", "balloon"),
+    "sleep" to listOf("sleeping", "zzz", "sleepy"),
+    "tired" to listOf("weary", "tired", "yawn"),
+    "sick" to listOf("mask", "thermometer", "nauseated", "vomiting", "sneezing"),
+    "think" to listOf("thinking"),
+    "wink" to listOf("winking"),
+    "kiss" to listOf("kiss", "blowing"),
+    "wave" to listOf("waving"),
+    "flex" to listOf("biceps"),
+    "money" to listOf("dollar", "money", "banknote", "coin", "yen", "euro", "pound"),
+    "music" to listOf("musical", "note", "headphones", "guitar", "microphone"),
+    "food" to listOf("pizza", "burger", "taco", "cake", "apple", "bread", "coffee"),
+    "car" to listOf("automobile", "car", "taxi", "bus"),
+    "star" to listOf("star", "sparkles"),
+    "poop" to listOf("pile of poo")
+)
+
+private fun getEmojiSearchableText(emojiData: EmojiData): String {
+    val cached = emojiSearchNameCache[emojiData.emoji]
+    if (cached != null) return cached
+
+    val sb = StringBuilder()
+    val raw = emojiData.emoji
+    var i = 0
+    while (i < raw.length) {
+        val cp = raw.codePointAt(i)
+        i += Character.charCount(cp)
+        // Skip variation selectors & ZWJ joiners when building searchable Unicode names
+        if (cp == 0xFE0F || cp == 0xFE0E || cp == 0x200D) continue
+        val name = try {
+            Character.getName(cp)
+        } catch (_: Throwable) {
+            null
+        }
+        if (!name.isNullOrEmpty()) {
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(name.lowercase(java.util.Locale.ROOT))
+        }
+    }
+    if (sb.isNotEmpty()) sb.append(' ')
+    sb.append(emojiData.category.replace('_', ' ').lowercase(java.util.Locale.ROOT))
+    val result = sb.toString()
+    emojiSearchNameCache[emojiData.emoji] = result
+    return result
+}
+
+fun searchEmojis(emojis: List<EmojiData>, query: String, limit: Int = 80): List<EmojiData> {
+    val normalized = query.trim().lowercase(java.util.Locale.ROOT)
+    if (normalized.isEmpty()) return emptyList()
+
+    val tokens = normalized.split(' ').filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return emptyList()
+
+    val exactMatches = ArrayList<EmojiData>()
+    val broadMatches = ArrayList<EmojiData>()
+
+    for (emojiData in emojis) {
+        if (emojiData.emoji.contains(normalized)) {
+            exactMatches.add(emojiData)
+            continue
+        }
+        val searchable = getEmojiSearchableText(emojiData)
+        val matchesAllDirect = tokens.all { token -> searchable.contains(token) }
+        if (matchesAllDirect) {
+            exactMatches.add(emojiData)
+            continue
+        }
+        val matchesWithSynonyms = tokens.all { token ->
+            if (searchable.contains(token)) {
+                true
+            } else {
+                val aliases = EMOJI_SEARCH_SYNONYMS[token]
+                aliases?.any { alias -> searchable.contains(alias) } == true
+            }
+        }
+        if (matchesWithSynonyms) {
+            broadMatches.add(emojiData)
+        }
+    }
+
+    if (exactMatches.size >= limit) return exactMatches.subList(0, limit)
+    val result = ArrayList<EmojiData>(minOf(exactMatches.size + broadMatches.size, limit))
+    result.addAll(exactMatches)
+    val remaining = limit - result.size
+    if (remaining > 0) {
+        result.addAll(broadMatches.take(remaining))
+    }
+    return result
+}
+

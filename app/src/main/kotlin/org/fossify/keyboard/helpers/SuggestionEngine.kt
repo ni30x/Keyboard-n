@@ -3,6 +3,7 @@ package org.fossify.keyboard.helpers
 import android.content.Context
 import android.text.InputType
 import android.util.Log
+import org.fossify.keyboard.BuildConfig
 import org.fossify.keyboard.databases.LearnedWordsDatabase
 import org.fossify.keyboard.models.LearnedWord
 import java.io.BufferedReader
@@ -86,6 +87,7 @@ object SuggestionEngine {
     )
 
     private fun logDebug(msg: String) {
+        if (!BuildConfig.DEBUG) return
         try {
             Log.d(TAG, msg)
         } catch (_: Throwable) {}

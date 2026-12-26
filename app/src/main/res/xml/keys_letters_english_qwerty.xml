@@ -115,7 +115,7 @@
             app:keyEdgeFlags="left"
             app:keyLabel="\?123" />
         <Key
-            app:keyLabel="\@"
+            app:keyLabel=","
             app:keyRole="tools"
             app:popupKeyboard="@xml/popup_tools_with_emoji_key"
             app:secondaryKeyIcon="@drawable/ic_emoji_emotions_outline_vector" />

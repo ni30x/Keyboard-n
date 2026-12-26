@@ -21,7 +21,7 @@
             app:keyEdgeFlags="left"
             app:keyLabel="\@" />
         <Key app:keyLabel="\#" />
-        <Key app:keyLabel="$" />
+        <Key app:keyLabel="£" />
         <Key app:keyLabel="_" />
         <Key app:keyLabel="&amp;" />
         <Key

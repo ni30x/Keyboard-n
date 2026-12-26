@@ -1,8 +1,9 @@
 <TextView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    android:background="@drawable/minikeyboard_background"
+    android:layout_width="@dimen/key_popup_size"
+    android:layout_height="@dimen/key_popup_size"
+    android:background="@drawable/bg_key_popup_circle"
+    android:elevation="@dimen/key_popup_elevation"
     android:gravity="center"
     android:includeFontPadding="false"
     android:textColor="@color/md_grey_white"
-    android:textSize="24sp" />
+    android:textSize="@dimen/key_popup_text_size" />

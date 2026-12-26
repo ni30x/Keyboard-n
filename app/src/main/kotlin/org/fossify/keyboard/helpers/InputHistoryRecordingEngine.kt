@@ -435,7 +435,11 @@ object InputHistoryRecordingEngine {
     @Volatile
     private var activeSessionToken: Long = 0L
     @Volatile
-    private var hasCompactedOnStartup: Boolean = false
+    private var hasCompletedStartupCompaction: Boolean = false
+    @Volatile
+    private var hasCompletedOldDraftRecovery: Boolean = false
+    @Volatile
+    private var isStartupRecoveryInFlight: Boolean = false
 
     private val saveOpIdCounter = java.util.concurrent.atomic.AtomicLong(0L)
     private val dbTaskLock = Any()
@@ -654,6 +658,119 @@ object InputHistoryRecordingEngine {
             val key = "($userId,$packageName,$fieldFingerprint)"
             fieldLifecycleCache[key] = entry
         }
+    }
+
+    internal fun scheduleStartupMaintenanceIfNeeded(
+        appContext: Context,
+        now: Long,
+        resolvedFingerprint: String
+    ): Long? {
+        val (activeId, shouldCompact, shouldRecover, runRecoveryNow) = synchronized(engineLock) {
+            val needCompact = !hasCompletedStartupCompaction
+            val needRecover = !hasCompletedOldDraftRecovery
+            val needRecovery = (needCompact || needRecover) && !isStartupRecoveryInFlight
+            if (needRecovery) {
+                isStartupRecoveryInFlight = true
+            }
+            StartupRecoveryDecision(
+                activeRowId = currentSessionRowId,
+                shouldCompact = needCompact,
+                shouldRecover = needRecover,
+                shouldRunRecovery = needRecovery
+            )
+        }
+
+        if (runRecoveryNow) {
+            return enqueueDbTask(
+                opLabel = "startup_recovery",
+                sessionId = currentLifecycleId,
+                fieldFingerprint = resolvedFingerprint,
+                onFailure = {
+                    synchronized(engineLock) {
+                        isStartupRecoveryInFlight = false
+                    }
+                }
+            ) {
+                try {
+                    val db = InputHistoryDatabase.getInstance(appContext)
+                    if (shouldCompact) {
+                        compactAllDuplicateLifecyclesInDb(db)
+                        synchronized(engineLock) {
+                            hasCompletedStartupCompaction = true
+                        }
+                    }
+                    if (shouldRecover) {
+                        db.inputHistoryDao().markOldDraftsAsRecovered(activeId, processStartTime)
+                        synchronized(engineLock) {
+                            hasCompletedOldDraftRecovery = true
+                        }
+                    }
+                    runRetentionCleanupIfEnabled(db, appContext, now)
+                } finally {
+                    synchronized(engineLock) {
+                        isStartupRecoveryInFlight = false
+                    }
+                }
+            }
+        }
+
+        // Recovery already completed or is in flight; still keep retention cleanup responsive
+        // to live settings changes without scheduling redundant recovery queries.
+        val isRecoveryStillInFlight = synchronized(engineLock) { isStartupRecoveryInFlight }
+        if (isRecoveryStillInFlight) {
+            return null
+        }
+
+        val shouldRunRetention = try {
+            val config = Config.newInstance(appContext)
+            val retentionDays = config.historyRetentionDays
+            retentionDays > 0 && config.isRetentionAcknowledged(retentionDays)
+        } catch (_: Exception) {
+            false
+        }
+        if (!shouldRunRetention) {
+            return null
+        }
+
+        return enqueueDbTask(
+            opLabel = "retention_cleanup",
+            sessionId = currentLifecycleId,
+            fieldFingerprint = resolvedFingerprint
+        ) {
+            val db = InputHistoryDatabase.getInstance(appContext)
+            runRetentionCleanupIfEnabled(db, appContext, now)
+        }
+    }
+
+    private data class StartupRecoveryDecision(
+        val activeRowId: Long,
+        val shouldCompact: Boolean,
+        val shouldRecover: Boolean,
+        val shouldRunRecovery: Boolean
+    )
+
+    private fun runRetentionCleanupIfEnabled(
+        db: InputHistoryDatabase,
+        appContext: Context,
+        now: Long
+    ) {
+        val config = Config.newInstance(appContext)
+        val retentionDays = config.historyRetentionDays
+        if (retentionDays > 0 && config.isRetentionAcknowledged(retentionDays)) {
+            val cutoff = now - (retentionDays.toLong() * 86_400_000L)
+            val deletedCount = db.inputHistoryDao().deleteOlderThan(cutoff)
+            if (deletedCount > 0) {
+                AppLogManager.log("RETENTION", "Deleted $deletedCount rows older than $retentionDays days (cutoff=$cutoff)")
+            }
+        }
+    }
+
+    internal fun isStartupRecoveryCompletedForTest(): Boolean = synchronized(engineLock) {
+        hasCompletedStartupCompaction && hasCompletedOldDraftRecovery
+    }
+
+    internal fun isStartupRecoveryInFlightForTest(): Boolean = synchronized(engineLock) {
+        isStartupRecoveryInFlight
     }
 
     fun compactExistingLifecycleDuplicates(context: Context) {
@@ -1119,32 +1236,13 @@ object InputHistoryRecordingEngine {
         val resolvedFingerprint = AttributionResolver.fieldFingerprint(attribute)
         val newSessionCompositeKey = "($resolvedUserId,$resolvedPkg,$resolvedFingerprint)"
 
-        // Background task on keyboard start: mark old unfinished drafts as RECOVERED (Sub-phase 3.5 / Round 2 item 7),
-        // compact any duplicate lifecycle rows once on startup, and purge records older than retention period
+        // Background task on keyboard start: compact duplicate lifecycles and mark old unfinished drafts
+        // as RECOVERED once per process (marking complete only after success so failures retry),
+        // while keeping retention cleanup responsive to live settings changes.
         if (!isTestMode) {
             val appContext = context.applicationContext
             CaptureDiagnostics.init(appContext)
-            val (activeId, shouldCompact) = synchronized(engineLock) {
-                val compactNow = !hasCompactedOnStartup
-                hasCompactedOnStartup = true
-                currentSessionRowId to compactNow
-            }
-            enqueueDbTask(opLabel = "startup_recovery", sessionId = currentLifecycleId, fieldFingerprint = resolvedFingerprint) {
-                val db = InputHistoryDatabase.getInstance(appContext)
-                if (shouldCompact) {
-                    compactAllDuplicateLifecyclesInDb(db)
-                }
-                db.inputHistoryDao().markOldDraftsAsRecovered(activeId, processStartTime)
-                val config = Config.newInstance(appContext)
-                val retentionDays = config.historyRetentionDays
-                if (retentionDays > 0 && config.isRetentionAcknowledged(retentionDays)) {
-                    val cutoff = now - (retentionDays.toLong() * 86_400_000L)
-                    val deletedCount = db.inputHistoryDao().deleteOlderThan(cutoff)
-                    if (deletedCount > 0) {
-                        AppLogManager.log("RETENTION", "Deleted $deletedCount rows older than $retentionDays days (cutoff=$cutoff)")
-                    }
-                }
-            }
+            scheduleStartupMaintenanceIfNeeded(appContext, now, resolvedFingerprint)
         }
 
         val isIncognito = attribute != null && ((attribute.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0)
@@ -6026,7 +6124,9 @@ object InputHistoryRecordingEngine {
                     System.nanoTime() / 1_000_000L
                 }
             }
-            hasCompactedOnStartup = false
+            hasCompletedStartupCompaction = false
+            hasCompletedOldDraftRecovery = false
+            isStartupRecoveryInFlight = false
         }
         dbWriteInterceptor = null
         dbWriteFailureCount.set(0L)

@@ -203,6 +203,52 @@ class MigrationSafetyTest {
             assertFalse("Migration 8->9 must never delete from input_history", upper.contains("DELETE FROM"))
         }
     }
+
+    @Test
+    fun testMigration9To10_AddsMinimalIndexesNonDestructively() {
+        val executedSqlStatements = ArrayList<String>()
+
+        val mockDb = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java)
+        ) { _, method, args ->
+            if (method.name == "execSQL" && args != null && args.isNotEmpty()) {
+                executedSqlStatements.add(args[0].toString())
+            }
+            null
+        } as SupportSQLiteDatabase
+
+        assertEquals(9, InputHistoryDatabase.MIGRATION_9_10.startVersion)
+        assertEquals(10, InputHistoryDatabase.MIGRATION_9_10.endVersion)
+
+        InputHistoryDatabase.MIGRATION_9_10.migrate(mockDb)
+
+        assertEquals(3, executedSqlStatements.size)
+        assertTrue(
+            "Expected composite lifecycle index",
+            executedSqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_input_history_lifecycle_id_end_timestamp_id`") &&
+                    it.contains("(`lifecycle_id` ASC, `end_timestamp` DESC, `id` DESC)")
+            }
+        )
+        assertTrue(
+            "Expected start_timestamp index",
+            executedSqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_input_history_start_timestamp`")
+            }
+        )
+        assertTrue(
+            "Expected end_timestamp index",
+            executedSqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_input_history_end_timestamp`")
+            }
+        )
+
+        for (sql in executedSqlStatements) {
+            val upper = sql.uppercase()
+            assertFalse("Migration 9->10 must never drop existing tables", upper.contains("DROP TABLE"))
+            assertFalse("Migration 9->10 must never delete from input_history", upper.contains("DELETE FROM"))
+            assertFalse("Migration 9->10 must never alter table rows", upper.contains("UPDATE "))
+        }
+    }
 }
-
-

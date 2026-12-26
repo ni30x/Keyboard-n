@@ -54,6 +54,39 @@ class KeyboardRenderer(
     companion object {
         const val RELEASE_FADE_DURATION_MS = 80L
         private const val MAX_LATENCY_HISTORY = 30
+        private const val DEFAULT_POPUP_SHADOW_ALPHA = 110
+        private const val POPUP_SHADOW_DY_FACTOR = 0.35f
+        private const val TOP_LEGEND_CAP_HEIGHT_RATIO = 0.72f
+
+        internal fun computeSingleLetterBaselineY(
+            keyY: Int,
+            keyHeight: Int,
+            ascent: Float,
+            descent: Float
+        ): Float {
+            return keyY + (keyHeight / 2f) - ((ascent + descent) / 2f)
+        }
+
+        internal fun computePreviewBubbleRect(
+            keyRect: Rect,
+            viewWidth: Int,
+            popupSize: Float,
+            popupGap: Float,
+            edgePadding: Float,
+            outRect: RectF
+        ): RectF {
+            val rawLeft = keyRect.exactCenterX() - popupSize / 2f
+            val maxLeft = (viewWidth - popupSize - edgePadding).coerceAtLeast(edgePadding)
+            val clampedLeft = if (viewWidth > 0) rawLeft.coerceIn(edgePadding, maxLeft) else rawLeft
+            val bubbleBottom = (keyRect.top - popupGap).coerceAtLeast(popupSize)
+            outRect.set(
+                clampedLeft,
+                bubbleBottom - popupSize,
+                clampedLeft + popupSize,
+                bubbleBottom
+            )
+            return outRect
+        }
     }
 
     // Static buffer cache
@@ -178,6 +211,15 @@ class KeyboardRenderer(
     private var mNumpadEnterBg: Drawable? = null
     private var mPillKeyBg: Drawable? = null
     private var mSpaceKeyBg: Drawable? = null
+    private var mViewWidth: Int = 0
+    private val mPopupBgColor: Int = ContextCompat.getColor(context, R.color.key_popup_bg)
+    private val mPopupSize: Float = context.resources.getDimension(R.dimen.key_popup_size)
+    private val mPopupCornerRadius: Float = context.resources.getDimension(R.dimen.key_popup_corner_radius)
+    private val mPopupTextSize: Float = context.resources.getDimension(R.dimen.key_popup_text_size)
+    private val mPopupGap: Float = context.resources.getDimension(R.dimen.key_popup_gap)
+    private val mPopupElevation: Float = context.resources.getDimension(R.dimen.key_popup_elevation)
+    private val mPopupEdgePadding: Float = context.resources.getDimension(R.dimen.key_popup_edge_padding)
+    private val mActionKeyIconSize: Int = context.resources.getDimensionPixelSize(R.dimen.action_key_icon_size)
 
     /**
      * Updates styling colors and typography specifications.
@@ -215,9 +257,16 @@ class KeyboardRenderer(
         mTopSmallNumberMarginHeight = topSmallNumberMarginHeight
         mPalette = palette
 
-        mPreviewBgPaint.color = mPrimaryColor
-        mPreviewBorderPaint.color = mTextColor
+        mPreviewBgPaint.color = if (palette?.isDark == false) palette.letterKeyColor else mPopupBgColor
+        mPreviewBgPaint.setShadowLayer(
+            mPopupElevation,
+            0f,
+            mPopupElevation * POPUP_SHADOW_DY_FACTOR,
+            Color.argb(DEFAULT_POPUP_SHADOW_ALPHA, 0, 0, 0)
+        )
+        mPreviewBorderPaint.color = Color.TRANSPARENT
         mPreviewTextPaint.color = mTextColor
+        mPreviewTextPaint.textSize = mPopupTextSize
 
         mIsStaticDirty = true
     }
@@ -234,6 +283,7 @@ class KeyboardRenderer(
         isShifted: Boolean
     ) {
         mRenderInfos.clear()
+        mViewWidth = width
         if (keys.isEmpty() || width <= 0 || height <= 0) {
             mIsStaticDirty = true
             return
@@ -324,8 +374,19 @@ class KeyboardRenderer(
                         info.multilineRowY = rowYs
                         info.labelX = key.x + key.width / 2f
                     } else {
+                        val isAlphabetGlyph = !isNumPad && !info.isSpaceKey && !info.isPillKey &&
+                            adjustedLabel.length == 1 && adjustedLabel[0].isLetter()
                         info.labelX = key.x + key.width / 2f
-                        info.labelY = key.y + (key.height / 2f) + ((info.labelTextSize - mMainTextPaint.descent()) / 2f)
+                        info.labelY = if (isAlphabetGlyph) {
+                            computeSingleLetterBaselineY(
+                                keyY = key.y,
+                                keyHeight = key.height,
+                                ascent = mMainTextPaint.ascent(),
+                                descent = mMainTextPaint.descent()
+                            )
+                        } else {
+                            key.y + (key.height / 2f) + ((info.labelTextSize - mMainTextPaint.descent()) / 2f)
+                        }
                     }
                 }
 
@@ -336,7 +397,11 @@ class KeyboardRenderer(
                     mSmallTextPaint.textSize = mTopSmallNumberSize
                     mSmallTextPaint.getTextBounds(key.topSmallNumber, 0, key.topSmallNumber.length, mTempRect)
                     info.topNumberX = key.x + key.width - mTempRect.width() / 2f - mTopSmallNumberMarginWidth
-                    info.topNumberY = key.y + mTopSmallNumberSize + mTopSmallNumberMarginHeight
+                    info.topNumberY = if (mTempRect.top < 0) {
+                        key.y + mTopSmallNumberMarginHeight - mTempRect.top
+                    } else {
+                        key.y + mTopSmallNumberSize * TOP_LEGEND_CAP_HEIGHT_RATIO + mTopSmallNumberMarginHeight
+                    }
                 }
             } else if (key.icon != null) {
                 info.hasIcon = true
@@ -357,9 +422,11 @@ class KeyboardRenderer(
                     val sy = key.y + (key.height * 0.25f).toInt()
                     info.secondaryIconBounds.set(sx - sw / 2, sy - sh / 2, sx + sw / 2, sy + sh / 2)
                 } else {
-                    val dx = key.x + (key.width - icon.intrinsicWidth) / 2
-                    val dy = key.y + (key.height - icon.intrinsicHeight) / 2
-                    info.iconBounds.set(dx, dy, dx + icon.intrinsicWidth, dy + icon.intrinsicHeight)
+                    val iconW = if (info.isEnterKey) mActionKeyIconSize else icon.intrinsicWidth
+                    val iconH = if (info.isEnterKey) mActionKeyIconSize else icon.intrinsicHeight
+                    val dx = key.x + (key.width - iconW) / 2
+                    val dy = key.y + (key.height - iconH) / 2
+                    info.iconBounds.set(dx, dy, dx + iconW, dy + iconH)
                 }
             }
 
@@ -368,6 +435,8 @@ class KeyboardRenderer(
 
         mIsStaticDirty = true
     }
+
+    internal fun getRenderInfoForTest(index: Int): KeyRenderInfo? = mRenderInfos.getOrNull(index)
 
     /**
      * Renders the static keyboard bitmap containing all unpressed keys.
@@ -577,36 +646,35 @@ class KeyboardRenderer(
      * Zero WindowManager IPC, compact Gboard proportions, 100% on the hot render path.
      */
     private fun drawInViewPreview(canvas: Canvas, info: KeyRenderInfo) {
-        val key = info.key
-        val keyRect = info.keyRect
-
-        // Noticeably smaller, independent popup preview scale (~78% of key size)
-        val popupScale = 0.78f
-        val bubbleWidth = (keyRect.width() * popupScale).coerceAtLeast(32f)
-        val bubbleHeight = (keyRect.height() * popupScale).coerceAtLeast(36f)
-        val bubbleCenterX = keyRect.exactCenterX()
-        val bubbleBottom = (keyRect.top - 2f).coerceAtLeast(bubbleHeight)
-
-        mPreviewBubbleRect.set(
-            bubbleCenterX - bubbleWidth / 2f,
-            bubbleBottom - bubbleHeight,
-            bubbleCenterX + bubbleWidth / 2f,
-            bubbleBottom
+        val effectiveWidth = if (mViewWidth > 0) mViewWidth else keyboardView.width
+        computePreviewBubbleRect(
+            keyRect = info.keyRect,
+            viewWidth = effectiveWidth,
+            popupSize = mPopupSize,
+            popupGap = mPopupGap,
+            edgePadding = mPopupEdgePadding,
+            outRect = mPreviewBubbleRect
         )
 
-        // Draw shadow/elevation & bubble
-        mPreviewBgPaint.color = mPrimaryColor
-        canvas.drawRoundRect(mPreviewBubbleRect, 10f, 10f, mPreviewBgPaint)
+        mPreviewBgPaint.color = if (mPalette?.isDark == false) mPalette!!.letterKeyColor else mPopupBgColor
+        mPreviewBgPaint.setShadowLayer(
+            mPopupElevation,
+            0f,
+            mPopupElevation * POPUP_SHADOW_DY_FACTOR,
+            Color.argb(DEFAULT_POPUP_SHADOW_ALPHA, 0, 0, 0)
+        )
+        canvas.drawRoundRect(
+            mPreviewBubbleRect,
+            mPopupCornerRadius,
+            mPopupCornerRadius,
+            mPreviewBgPaint
+        )
 
-        mPreviewBorderPaint.color = mTextColor.adjustAlpha(0.25f)
-        canvas.drawRoundRect(mPreviewBubbleRect, 10f, 10f, mPreviewBorderPaint)
-
-        // Draw character in sleek proportion
-        mPreviewTextPaint.textSize = bubbleHeight * 0.52f
+        mPreviewTextPaint.textSize = mPopupTextSize
         mPreviewTextPaint.color = mTextColor
-        mPreviewTextPaint.typeface = Typeface.DEFAULT_BOLD
+        mPreviewTextPaint.typeface = mCachedRegularTypeface ?: Typeface.DEFAULT
 
-        val textY = mPreviewBubbleRect.centerY() + ((mPreviewTextPaint.textSize - mPreviewTextPaint.descent()) / 2f)
+        val textY = mPreviewBubbleRect.centerY() - ((mPreviewTextPaint.ascent() + mPreviewTextPaint.descent()) / 2f)
         val previewChar = if (mPreviewLabel.isNotEmpty()) mPreviewLabel else info.label
         canvas.drawText(previewChar, mPreviewBubbleRect.centerX(), textY, mPreviewTextPaint)
     }
@@ -627,18 +695,21 @@ class KeyboardRenderer(
                 return
             }
             mPreviewLabel = info.label
-            val keyRect = info.keyRect
-            val popupScale = 0.78f
-            val bubbleWidth = (keyRect.width() * popupScale).coerceAtLeast(32f)
-            val bubbleHeight = (keyRect.height() * popupScale).coerceAtLeast(36f)
-            val bubbleCenterX = keyRect.exactCenterX()
-            val bubbleBottom = (keyRect.top - 2f).coerceAtLeast(bubbleHeight)
-
+            val effectiveWidth = if (mViewWidth > 0) mViewWidth else keyboardView.width
+            computePreviewBubbleRect(
+                keyRect = info.keyRect,
+                viewWidth = effectiveWidth,
+                popupSize = mPopupSize,
+                popupGap = mPopupGap,
+                edgePadding = mPopupEdgePadding,
+                outRect = mPreviewBubbleRect
+            )
+            val shadowPad = (mPopupElevation * 2f).toInt().coerceAtLeast(4)
             mTempRect.set(
-                (bubbleCenterX - bubbleWidth / 2f - 4).toInt(),
-                (bubbleBottom - bubbleHeight - 4).toInt(),
-                (bubbleCenterX + bubbleWidth / 2f + 4).toInt(),
-                keyRect.bottom + 4
+                (mPreviewBubbleRect.left - shadowPad).toInt(),
+                (mPreviewBubbleRect.top - shadowPad).toInt(),
+                (mPreviewBubbleRect.right + shadowPad).toInt(),
+                max(info.keyRect.bottom, mPreviewBubbleRect.bottom.toInt()) + shadowPad
             )
             mPreviousPreviewRect.set(mTempRect)
             keyboardView.invalidate(mTempRect)

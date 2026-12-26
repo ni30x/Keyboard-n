@@ -40,6 +40,7 @@ import android.widget.inline.InlineContentView
 import androidx.annotation.RequiresApi
 import androidx.core.animation.doOnEnd
 import androidx.core.animation.doOnStart
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.children
 import androidx.core.view.updateMarginsRelative
@@ -70,6 +71,7 @@ import org.fossify.keyboard.R
 import org.fossify.keyboard.activities.ManageClipboardItemsActivity
 import org.fossify.keyboard.activities.SettingsActivity
 import org.fossify.keyboard.adapters.ClipsKeyboardAdapter
+import org.fossify.keyboard.adapters.EmojiSearchResultsAdapter
 import org.fossify.keyboard.adapters.EmojisAdapter
 import org.fossify.keyboard.databinding.ItemEmojiCategoryBinding
 import org.fossify.keyboard.databinding.KeyboardKeyPreviewBinding
@@ -116,6 +118,7 @@ import org.fossify.keyboard.helpers.TouchPersonalizationManager
 import org.fossify.keyboard.helpers.getCategoryIconRes
 import org.fossify.keyboard.helpers.parseRawEmojiSpecsFile
 import org.fossify.keyboard.helpers.parseRawJsonSpecsFile
+import org.fossify.keyboard.helpers.searchEmojis
 import org.fossify.keyboard.interfaces.OnKeyboardActionListener
 import org.fossify.keyboard.interfaces.RefreshClipsListener
 import org.fossify.keyboard.models.Clip
@@ -123,6 +126,7 @@ import org.fossify.keyboard.models.ClipsSectionLabel
 import org.fossify.keyboard.models.ListItem
 import java.util.Arrays
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 @SuppressLint("UseCompatLoadingForDrawables", "ClickableViewAccessibility")
 class MyKeyboardView @JvmOverloads constructor(
@@ -244,7 +248,15 @@ class MyKeyboardView @JvmOverloads constructor(
     private var mToolbarHolder: View? = null
     private var mClipboardManagerHolder: View? = null
     private var mEmojiPaletteHolder: View? = null
+    private var mBottomSystemInsetPx: Int = 0
+    private var mIsDarkPalette: Boolean = true
     private var emojiCompatMetadataVersion = 0
+    private val mEmojiLoadGeneration = AtomicInteger(0)
+    var isEmojiSearchMode: Boolean = false
+        private set
+    private var mLoadedEmojis: List<EmojiData> = emptyList()
+    private var mEmojiSearchQuery: String = ""
+    private var mEmojiSearchResultsAdapter: EmojiSearchResultsAdapter? = null
 
     // For multi-tap
     private var mLastTapTime = 0L
@@ -275,7 +287,28 @@ class MyKeyboardView @JvmOverloads constructor(
         private const val DELAY_AFTER_PREVIEW = 0
         private const val REPEAT_INTERVAL = 50 // ~20 keys per second
         private const val REPEAT_START_DELAY = 400
+        internal const val EMOJI_GRID_SPAN_COUNT = 8
+        internal const val EMOJI_PANEL_FADE_DURATION_MS = 120L
+        private const val EMOJI_PANEL_MAX_SCREEN_RATIO = 0.65f
         private val LONGPRESS_TIMEOUT = ViewConfiguration.getLongPressTimeout()
+        private val DIGIT_REGEX = Regex("\\d")
+
+        internal fun computeExpandedEmojiPanelHeightPx(
+            targetTotalHeightPx: Int,
+            bottomNavInsetPx: Int,
+            screenHeightPx: Int,
+            minHeightPx: Int
+        ): Int {
+            val safeMin = minHeightPx.coerceAtLeast(1)
+            val desiredContentHeight = (targetTotalHeightPx - bottomNavInsetPx.coerceAtLeast(0))
+                .coerceAtLeast(safeMin)
+            val maxResponsiveHeight = if (screenHeightPx > 0) {
+                (screenHeightPx * EMOJI_PANEL_MAX_SCREEN_RATIO).toInt().coerceAtLeast(safeMin)
+            } else {
+                desiredContentHeight
+            }
+            return desiredContentHeight.coerceAtMost(maxResponsiveHeight)
+        }
     }
 
     init {
@@ -555,7 +588,7 @@ class MyKeyboardView @JvmOverloads constructor(
                         layerDrawable.findDrawableByLayerId(R.id.clipboard_background_stroke)
                             .applyColorFilter(mStrokeColor)
                         layerDrawable.findDrawableByLayerId(R.id.clipboard_background_shape)
-                            .applyColorFilter(mBackgroundColor)
+                            .applyColorFilter(palette.pillColor)
                     }
 
                 setTextColor(mTextColor)
@@ -584,11 +617,14 @@ class MyKeyboardView @JvmOverloads constructor(
             clipboardContentPlaceholder2.setTextColor(mTextColor)
         }
 
+        mIsDarkPalette = palette.isDark
         setupEmojiPalette(
             toolbarColor = mKeyboardBackgroundColor,
             backgroundColor = mBackgroundColor,
-            textColor = mTextColor
+            textColor = mTextColor,
+            isDark = palette.isDark
         )
+        syncToolbarSlotDistribution()
         if (context.config.keyboardLanguage == LANGUAGE_VIETNAMESE_TELEX) {
             setupLanguageTelex()
         } else {
@@ -830,7 +866,7 @@ class MyKeyboardView @JvmOverloads constructor(
 
                 if (
                     key.topSmallNumber.isNotEmpty()
-                    && !(context.config.showNumbersRow && Regex("\\d").matches(key.topSmallNumber))
+                    && !(context.config.showNumbersRow && DIGIT_REGEX.matches(key.topSmallNumber))
                 ) {
                     val bounds = Rect().also {
                         smallLetterPaint.getTextBounds(
@@ -1091,6 +1127,7 @@ class MyKeyboardView @JvmOverloads constructor(
             clipboardValue.alpha = 0f
             clipboardClear.beGone()
             clipboardClear.alpha = 0f
+            syncToolbarSlotDistribution()
         }
     }
 
@@ -1130,12 +1167,14 @@ class MyKeyboardView @JvmOverloads constructor(
                 if (show) {
                     keyboardViewBinding?.clipboardValue?.beVisible()
                     keyboardViewBinding?.clipboardClear?.beVisible()
+                    syncToolbarSlotDistribution()
                 }
             }
             animSet.doOnEnd {
                 if (!show) {
                     keyboardViewBinding?.clipboardValue?.beGone()
                     keyboardViewBinding?.clipboardClear?.beGone()
+                    syncToolbarSlotDistribution()
                 }
             }
             animSet.start()
@@ -1760,69 +1799,294 @@ class MyKeyboardView @JvmOverloads constructor(
         keyboardViewBinding?.clipsList?.adapter = adapter
     }
 
-    private fun setupEmojiPalette(toolbarColor: Int, backgroundColor: Int, textColor: Int) {
-        keyboardViewBinding?.apply {
-            emojiPaletteTopBar.background = ColorDrawable(toolbarColor)
-            emojiPaletteHolder.background = ColorDrawable(backgroundColor)
-            emojiPaletteClose.applyColorFilter(textColor)
-            emojiPaletteLabel.setTextColor(textColor)
+    fun setBottomSystemInset(bottomInsetPx: Int) {
+        mBottomSystemInsetPx = bottomInsetPx.coerceAtLeast(0)
+        if (keyboardViewBinding?.emojiPaletteHolder?.visibility == View.VISIBLE) {
+            applyExpandedEmojiPanelHeight()
+        }
+    }
 
-            emojiPaletteBottomBar.background = ColorDrawable(toolbarColor)
-            emojiPaletteModeChange.apply {
-                setTextColor(textColor)
-                setOnClickListener {
-                    vibrateIfNeeded()
-                    closeEmojiPalette()
-                }
+    private fun applyExpandedEmojiPanelHeight() {
+        val holder = keyboardViewBinding?.emojiPaletteHolder ?: return
+        val targetTotalHeightPx = resources.getDimensionPixelSize(R.dimen.emoji_panel_total_height)
+        val minHeightPx = resources.getDimensionPixelSize(R.dimen.keyboard_view_height) +
+            resources.getDimensionPixelSize(R.dimen.toolbar_height)
+        val screenHeightPx = resources.displayMetrics.heightPixels
+        val expandedHeight = computeExpandedEmojiPanelHeightPx(
+            targetTotalHeightPx = targetTotalHeightPx,
+            bottomNavInsetPx = mBottomSystemInsetPx,
+            screenHeightPx = screenHeightPx,
+            minHeightPx = minHeightPx
+        )
+        val params = holder.layoutParams
+        if (params != null && params.height != expandedHeight) {
+            params.height = expandedHeight
+            holder.layoutParams = params
+        }
+    }
+
+    private fun bindEmojiPaletteControls() {
+        keyboardViewBinding?.apply {
+            emojiPaletteClose.setOnClickListener {
+                vibrateIfNeeded()
+                closeEmojiPalette()
             }
 
-            emojiPaletteBackspace.apply {
-                applyColorFilter(textColor)
-                setOnTouchListener { _, event ->
-                    when (event.action) {
-                        MotionEvent.ACTION_DOWN -> {
-                            isPressed = true
-                            mRepeatKeyIndex = mKeys.indexOfFirst { it.code == KEYCODE_DELETE }
-                            mCurrentKey = mRepeatKeyIndex
-                            vibrateIfNeeded()
-                            mOnKeyboardActionListener!!.onKey(KEYCODE_DELETE)
-                            // setup repeating backspace
-                            val msg = mHandler!!.obtainMessage(MSG_REPEAT)
-                            mHandler!!.sendMessageDelayed(msg, REPEAT_START_DELAY.toLong())
-                            true
-                        }
+            emojiSearchBar.setOnClickListener {
+                vibrateIfNeeded()
+                openEmojiSearchMode()
+            }
 
-                        MotionEvent.ACTION_UP -> {
-                            mHandler!!.removeMessages(MSG_REPEAT)
-                            mRepeatKeyIndex = NOT_A_KEY
-                            isPressed = false
-                            false
-                        }
+            emojiSearchBack.setOnClickListener {
+                vibrateIfNeeded()
+                closeEmojiSearchMode(reopenPalette = true)
+            }
 
-                        else -> false
+            emojiSearchClear.setOnClickListener {
+                vibrateIfNeeded()
+                clearEmojiSearchQuery()
+            }
+
+            emojiPaletteModeChange.setOnClickListener {
+                vibrateIfNeeded()
+                closeEmojiPalette()
+            }
+
+            emojiPaletteBackspace.setOnTouchListener { view, event ->
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        view.isPressed = true
+                        mRepeatKeyIndex = mKeys.indexOfFirst { it.code == KEYCODE_DELETE }
+                        mCurrentKey = mRepeatKeyIndex
+                        vibrateIfNeeded()
+                        mOnKeyboardActionListener?.onKey(KEYCODE_DELETE)
+                        // setup repeating backspace
+                        mHandler?.let { handler ->
+                            handler.removeMessages(MSG_REPEAT)
+                            val msg = handler.obtainMessage(MSG_REPEAT)
+                            handler.sendMessageDelayed(msg, REPEAT_START_DELAY.toLong())
+                        }
+                        true
                     }
+
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        mHandler?.removeMessages(MSG_REPEAT)
+                        mRepeatKeyIndex = NOT_A_KEY
+                        view.isPressed = false
+                        false
+                    }
+
+                    else -> false
                 }
             }
         }
+    }
 
+    private fun setupEmojiPalette(toolbarColor: Int, backgroundColor: Int, textColor: Int, isDark: Boolean) {
+        val emojiPanelBg = if (isDark) ContextCompat.getColor(context, R.color.emoji_panel_bg) else backgroundColor
+        val emojiNavBg = if (isDark) ContextCompat.getColor(context, R.color.emoji_nav_bg) else toolbarColor
+        val emojiBackTint = if (isDark) ContextCompat.getColor(context, R.color.emoji_category_unselected_icon) else textColor
+        val searchIconTint = if (isDark) ContextCompat.getColor(context, R.color.emoji_section_heading) else textColor.adjustAlpha(0.7f)
+        keyboardViewBinding?.apply {
+            emojiPaletteTopBar.background = ColorDrawable(emojiNavBg)
+            emojiContentHolder.background = ColorDrawable(emojiPanelBg)
+            emojiPaletteHolder.background = ColorDrawable(emojiPanelBg)
+            emojiPaletteClose.applyColorFilter(emojiBackTint)
+            emojiSearchIcon.applyColorFilter(searchIconTint)
+            emojiSearchStripIcon.applyColorFilter(searchIconTint)
+            emojiSearchBack.applyColorFilter(emojiBackTint)
+            emojiSearchClear.applyColorFilter(emojiBackTint)
+            emojiSearchStripHolder.background = ColorDrawable(emojiNavBg)
+            emojiSearchInputText.setTextColor(if (isDark) ContextCompat.getColor(context, R.color.emoji_category_selected_bg) else textColor)
+
+            emojiPaletteBottomBar.background = ColorDrawable(emojiNavBg)
+            emojiPaletteModeChange.setTextColor(textColor)
+            emojiPaletteBackspace.applyColorFilter(textColor)
+        }
+        bindEmojiPaletteControls()
         setupEmojis()
     }
 
     fun openEmojiPalette() {
-        keyboardViewBinding!!.emojiPaletteHolder.beVisible()
-        keyboardViewBinding!!.suggestionsHolder.beGone()
+        dismissPopupKeyboard()
+        isEmojiSearchMode = false
+        mEmojiSearchQuery = ""
+        bindEmojiPaletteControls()
+        keyboardViewBinding?.apply {
+            emojiSearchStripHolder.beGone()
+            applyExpandedEmojiPanelHeight()
+            toolbarHolder.beGone()
+            emojiPaletteHolder.animate().cancel()
+            emojiPaletteHolder.alpha = 0f
+            emojiPaletteHolder.beVisible()
+            emojiPaletteHolder.animate()
+                .alpha(1f)
+                .setDuration(EMOJI_PANEL_FADE_DURATION_MS)
+                .start()
+            suggestionsHolder.beGone()
+        }
         setupEmojis()
     }
 
-    private fun closeEmojiPalette() {
+    fun openEmojiSearchMode() {
+        dismissPopupKeyboard()
+        isEmojiSearchMode = true
+        mEmojiSearchQuery = ""
+        bindEmojiPaletteControls()
+        ensureEmojiSearchAdapter()
         keyboardViewBinding?.apply {
+            emojiPaletteHolder.animate().cancel()
             emojiPaletteHolder.beGone()
-            emojisList.scrollToPosition(0)
-            suggestionsHolder.beVisible()
+            toolbarHolder.beGone()
+            emojiSearchInputText.text = ""
+            emojiSearchClear.beGone()
+            emojiSearchStripHolder.beVisible()
+            suggestionsHolder.beGone()
+        }
+        if (mLoadedEmojis.isEmpty()) {
+            ensureBackgroundThread {
+                val fullList = parseRawEmojiSpecsFile(context, EMOJI_SPEC_FILE_PATH)
+                val systemFontPaint = Paint().apply { typeface = Typeface.DEFAULT }
+                val filtered = fullList.filter { emoji ->
+                    systemFontPaint.hasGlyph(emoji.emoji) || isEmojiSupportedByCompat(emoji.emoji)
+                }
+                Handler(Looper.getMainLooper()).post {
+                    mLoadedEmojis = filtered
+                    if (isEmojiSearchMode) {
+                        updateEmojiSearchResults()
+                    }
+                }
+            }
+        } else {
+            updateEmojiSearchResults()
+        }
+    }
+
+    fun closeEmojiSearchMode(reopenPalette: Boolean = true) {
+        if (!isEmojiSearchMode && keyboardViewBinding?.emojiSearchStripHolder?.visibility != View.VISIBLE) {
+            return
+        }
+        isEmojiSearchMode = false
+        mEmojiSearchQuery = ""
+        keyboardViewBinding?.apply {
+            emojiSearchStripHolder.beGone()
+            emojiSearchInputText.text = ""
+            emojiSearchClear.beGone()
+        }
+        if (reopenPalette) {
+            openEmojiPalette()
+        } else {
+            keyboardViewBinding?.apply {
+                if (!context.isDeviceLocked) {
+                    toolbarHolder.beVisible()
+                }
+                syncToolbarSlotDistribution()
+            }
+        }
+    }
+
+    fun appendEmojiSearchChar(ch: Char) {
+        if (!isEmojiSearchMode) return
+        if (mEmojiSearchQuery.length >= 32) return
+        mEmojiSearchQuery += ch
+        updateEmojiSearchResults()
+    }
+
+    fun deleteEmojiSearchChar() {
+        if (!isEmojiSearchMode || mEmojiSearchQuery.isEmpty()) return
+        mEmojiSearchQuery = mEmojiSearchQuery.dropLast(1)
+        updateEmojiSearchResults()
+    }
+
+    fun clearEmojiSearchQuery() {
+        mEmojiSearchQuery = ""
+        updateEmojiSearchResults()
+    }
+
+    fun commitFirstEmojiSearchResult(): Boolean {
+        val first = mEmojiSearchResultsAdapter?.items?.firstOrNull() ?: return false
+        mOnKeyboardActionListener?.onText(first.emoji)
+        vibrateIfNeeded()
+        context.config.addRecentEmoji(first.emoji)
+        return true
+    }
+
+    private fun ensureEmojiSearchAdapter() {
+        val list = keyboardViewBinding?.emojiSearchResultsList ?: return
+        if (list.layoutManager == null) {
+            list.layoutManager = androidx.recyclerview.widget.LinearLayoutManager(
+                context,
+                androidx.recyclerview.widget.LinearLayoutManager.HORIZONTAL,
+                false
+            )
+        }
+        if (mEmojiSearchResultsAdapter == null) {
+            mEmojiSearchResultsAdapter = EmojiSearchResultsAdapter(safeStorageContext) { emoji ->
+                mOnKeyboardActionListener?.onText(emoji.emoji)
+                vibrateIfNeeded()
+                context.config.addRecentEmoji(emoji.emoji)
+            }
+        }
+        if (list.adapter !== mEmojiSearchResultsAdapter) {
+            list.adapter = mEmojiSearchResultsAdapter
+        }
+    }
+
+    private fun updateEmojiSearchResults() {
+        val binding = keyboardViewBinding ?: return
+        ensureEmojiSearchAdapter()
+        binding.emojiSearchInputText.text = mEmojiSearchQuery
+        binding.emojiSearchClear.beVisibleIf(mEmojiSearchQuery.isNotEmpty())
+
+        val source = if (mLoadedEmojis.isNotEmpty()) mLoadedEmojis else parseRawEmojiSpecsFile(context, EMOJI_SPEC_FILE_PATH)
+        val results = if (mEmojiSearchQuery.isBlank()) {
+            val recent = context.config.recentlyUsedEmojis.mapNotNull { raw ->
+                source.firstOrNull { it.emoji == raw }
+            }
+            val recentSet = recent.mapTo(HashSet()) { it.emoji }
+            (recent + source.filterNot { it.emoji in recentSet }).take(40)
+        } else {
+            searchEmojis(source, mEmojiSearchQuery, limit = 80)
+        }
+
+        mEmojiSearchResultsAdapter?.updateItems(results)
+        binding.emojiSearchResultsList.beVisibleIf(results.isNotEmpty())
+        binding.emojiSearchEmpty.beVisibleIf(results.isEmpty() && mEmojiSearchQuery.isNotBlank())
+        if (results.isNotEmpty()) {
+            binding.emojiSearchResultsList.scrollToPosition(0)
+        }
+    }
+
+    private fun closeEmojiPalette() {
+        isEmojiSearchMode = false
+        mEmojiSearchQuery = ""
+        keyboardViewBinding?.apply {
+            emojiPaletteHolder.animate().cancel()
+            emojiPaletteHolder.alpha = 1f
+            emojiPaletteHolder.beGone()
+            emojiSearchStripHolder.beGone()
+            if ((emojisList.adapter?.itemCount ?: 0) > 0) {
+                emojisList.scrollToPosition(0)
+            }
+            if (!context.isDeviceLocked) {
+                toolbarHolder.beVisible()
+            }
+            syncToolbarSlotDistribution()
+        }
+    }
+
+    private fun isEmojiSupportedByCompat(emoji: String): Boolean {
+        return try {
+            EmojiCompat.isConfigured() &&
+                EmojiCompat.get().loadState == EmojiCompat.LOAD_STATE_SUCCEEDED &&
+                EmojiCompat.get().getEmojiMatch(emoji, emojiCompatMetadataVersion) == EMOJI_SUPPORTED
+        } catch (_: IllegalStateException) {
+            false
         }
     }
 
     private fun setupEmojis() {
+        val generation = mEmojiLoadGeneration.incrementAndGet()
         ensureBackgroundThread {
             val fullEmojiList = parseRawEmojiSpecsFile(context, EMOJI_SPEC_FILE_PATH)
             val systemFontPaint = Paint().apply {
@@ -1830,12 +2094,13 @@ class MyKeyboardView @JvmOverloads constructor(
             }
 
             val emojis = fullEmojiList.filter { emoji ->
-                systemFontPaint.hasGlyph(emoji.emoji) || (EmojiCompat.get().loadState == EmojiCompat.LOAD_STATE_SUCCEEDED && EmojiCompat.get()
-                    .getEmojiMatch(emoji.emoji, emojiCompatMetadataVersion) == EMOJI_SUPPORTED)
+                systemFontPaint.hasGlyph(emoji.emoji) || isEmojiSupportedByCompat(emoji.emoji)
             }
 
             Handler(Looper.getMainLooper()).post {
-                setupEmojiAdapter(emojis)
+                if (generation == mEmojiLoadGeneration.get()) {
+                    setupEmojiAdapter(emojis)
+                }
             }
         }
     }
@@ -1868,16 +2133,19 @@ class MyKeyboardView @JvmOverloads constructor(
     }
 
     private fun setupEmojiAdapter(emojis: List<EmojiData>) {
+        mLoadedEmojis = emojis
+        val binding = keyboardViewBinding ?: return
         val emojiCategories = prepareEmojiCategories(emojis)
-        var emojiItems = prepareEmojiItems(emojiCategories)
+        val initialEmojiItems = prepareEmojiItems(emojiCategories)
 
-        val emojiLayoutManager = AutoGridLayoutManager(
-            context = context,
-            itemWidth = context.resources.getDimensionPixelSize(R.dimen.emoji_item_size)
+        val emojiLayoutManager = androidx.recyclerview.widget.GridLayoutManager(
+            context,
+            EMOJI_GRID_SPAN_COUNT
         ).apply {
-            spanSizeLookup = object : SpanSizeLookup() {
+            spanSizeLookup = object : androidx.recyclerview.widget.GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
-                    return if (emojiItems[position] is EmojisAdapter.Item.Category) {
+                    val currentItems = (binding.emojisList.adapter as? EmojisAdapter)?.items ?: initialEmojiItems
+                    return if (currentItems.getOrNull(position) is EmojisAdapter.Item.Category) {
                         spanCount
                     } else {
                         1
@@ -1887,13 +2155,35 @@ class MyKeyboardView @JvmOverloads constructor(
         }
 
         val emojiCategoryIds = mutableMapOf<Int, String>()
-        val emojiCategoryColor = mTextColor.adjustAlpha(0.8f)
-        keyboardViewBinding?.emojiCategoriesStrip?.apply {
-            weightSum = emojiCategories.count().toFloat()
+        val selectedIconColor = if (mIsDarkPalette) {
+            ContextCompat.getColor(context, R.color.emoji_category_selected_icon)
+        } else {
+            mPrimaryColor
+        }
+        val unselectedIconColor = if (mIsDarkPalette) {
+            ContextCompat.getColor(context, R.color.emoji_category_unselected_icon)
+        } else {
+            mTextColor.adjustAlpha(0.75f)
+        }
+        val touchSize = context.resources.getDimensionPixelSize(R.dimen.emoji_nav_touch_size)
+
+        fun applyCategoryButtonState(button: ImageButton, selected: Boolean) {
+            if (selected) {
+                button.setBackgroundResource(R.drawable.bg_emoji_category_selected)
+                button.applyColorFilter(selectedIconColor)
+            } else {
+                button.setBackgroundResource(R.drawable.bg_emoji_category_unselected)
+                button.applyColorFilter(unselectedIconColor)
+            }
+        }
+
+        var selectedCategoryId: Int? = null
+        binding.emojiCategoriesStrip.apply {
             val strip = this
             removeAllViews()
-            emojiCategories.entries.forEach { (category, _) ->
-                ItemEmojiCategoryBinding.inflate(
+            var firstButton: ImageButton? = null
+            emojiCategories.entries.forEachIndexed { idx, (category, _) ->
+                val button = ItemEmojiCategoryBinding.inflate(
                     LayoutInflater.from(context),
                     this,
                     true
@@ -1901,69 +2191,73 @@ class MyKeyboardView @JvmOverloads constructor(
                     id = generateViewId()
                     emojiCategoryIds[id] = category
                     setImageResource(getCategoryIconRes(category))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        1f
-                    )
+                    layoutParams = LinearLayout.LayoutParams(touchSize, touchSize)
                     setOnClickListener {
-                        strip.children.filterIsInstance<ImageButton>().forEach {
-                            it.applyColorFilter(emojiCategoryColor)
+                        selectedCategoryId = id
+                        strip.children.filterIsInstance<ImageButton>().forEach { other ->
+                            applyCategoryButtonState(other, selected = other.id == id)
                         }
-                        applyColorFilter(mPrimaryColor)
-                        keyboardViewBinding?.emojisList?.stopScroll()
-                        emojiLayoutManager.scrollToPositionWithOffset(
-                            emojiItems.indexOfFirst { it is EmojisAdapter.Item.Category && it.value == category },
-                            0
-                        )
+                        binding.emojisList.stopScroll()
+                        val currentItems = (binding.emojisList.adapter as? EmojisAdapter)?.items ?: initialEmojiItems
+                        val targetIndex = currentItems.indexOfFirst { it is EmojisAdapter.Item.Category && it.value == category }
+                        val itemCount = binding.emojisList.adapter?.itemCount ?: 0
+                        if (targetIndex in 0 until itemCount) {
+                            emojiLayoutManager.scrollToPositionWithOffset(targetIndex, 0)
+                        }
                     }
-                    applyColorFilter(emojiCategoryColor)
+                    applyCategoryButtonState(this, selected = idx == 0)
                 }
+                if (idx == 0) {
+                    firstButton = button
+                    selectedCategoryId = button.id
+                }
+            }
+            if (firstButton != null) {
+                binding.emojiCategoriesScroll.scrollTo(0, 0)
             }
         }
 
-        keyboardViewBinding?.emojisList?.apply {
+        binding.emojisList.apply {
             layoutManager = emojiLayoutManager
-            adapter = EmojisAdapter(context = safeStorageContext, items = emojiItems) { emoji ->
-                mOnKeyboardActionListener!!.onText(emoji.emoji)
+            adapter = EmojisAdapter(
+                context = safeStorageContext,
+                items = initialEmojiItems,
+                isDarkMode = mIsDarkPalette
+            ) { emoji ->
+                mOnKeyboardActionListener?.onText(emoji.emoji)
                 vibrateIfNeeded()
 
                 context.config.addRecentEmoji(emoji.emoji)
                 (adapter as? EmojisAdapter)?.apply {
-                    emojiItems = prepareEmojiItems(prepareEmojiCategories(emojis))
-                    updateItems(emojiItems)
+                    updateItems(prepareEmojiItems(prepareEmojiCategories(emojis)))
                 }
             }
 
             clearOnScrollListeners()
             onScroll { offset ->
-                keyboardViewBinding!!.emojiPaletteTopBar.elevation = when {
+                binding.emojiPaletteTopBar.elevation = when {
                     offset > 4 -> context.resources.getDimensionPixelSize(R.dimen.one_dp).toFloat()
                     else -> 0f
                 }
 
-                emojiLayoutManager.findFirstCompletelyVisibleItemPosition()
-                    .also { firstVisibleIndex ->
-                        emojiItems
-                            .withIndex()
-                            .lastOrNull { it.value is EmojisAdapter.Item.Category && it.index <= firstVisibleIndex }
-                            ?.also { activeCategory ->
-                                val id = emojiCategoryIds.entries.first {
-                                    it.value == (activeCategory.value as EmojisAdapter.Item.Category).value
-                                }.key
-
-                                keyboardViewBinding
-                                    ?.emojiCategoriesStrip
-                                    ?.children
-                                    ?.filterIsInstance<ImageButton>()
-                                    ?.forEach { button ->
-                                        val selected = button.id == id
-                                        button.applyColorFilter(
-                                            if (selected) mPrimaryColor else emojiCategoryColor
-                                        )
-                                    }
+                val firstVisibleIndex = emojiLayoutManager.findFirstCompletelyVisibleItemPosition()
+                if (firstVisibleIndex != androidx.recyclerview.widget.RecyclerView.NO_POSITION) {
+                    val currentItems = (adapter as? EmojisAdapter)?.items ?: return@onScroll
+                    val activeCategory = currentItems
+                        .withIndex()
+                        .lastOrNull { it.value is EmojisAdapter.Item.Category && it.index <= firstVisibleIndex }
+                    val categoryName = (activeCategory?.value as? EmojisAdapter.Item.Category)?.value
+                    val activeId = emojiCategoryIds.entries.firstOrNull { it.value == categoryName }?.key
+                    if (activeId != null && activeId != selectedCategoryId) {
+                        selectedCategoryId = activeId
+                        binding.emojiCategoriesStrip
+                            .children
+                            .filterIsInstance<ImageButton>()
+                            .forEach { button ->
+                                applyCategoryButtonState(button, selected = button.id == activeId)
                             }
                     }
+                }
             }
         }
     }
@@ -2037,6 +2331,43 @@ class MyKeyboardView @JvmOverloads constructor(
         updateSuggestionsToolbarLayout()
     }
 
+    internal fun syncToolbarSlotDistribution() {
+        val binding = keyboardViewBinding ?: return
+        val hasInlineOrClip = (binding.clipboardValue.visibility == View.VISIBLE && binding.clipboardValue.alpha > 0f) || hasInlineViews()
+        binding.suggestionsHolder.beVisibleIf(hasInlineOrClip && binding.emojiPaletteHolder.visibility != View.VISIBLE)
+
+        val useEqualSlots = binding.toolbarQuickActionsHolder.visibility == View.VISIBLE &&
+            !hasInlineOrClip &&
+            binding.clipboardClear.visibility != View.VISIBLE &&
+            binding.attributionChip.visibility != View.VISIBLE
+
+        val expandParams = binding.toolbarExpandButton.layoutParams as? androidx.constraintlayout.widget.ConstraintLayout.LayoutParams ?: return
+        val actionsParams = binding.toolbarQuickActionsHolder.layoutParams as? androidx.constraintlayout.widget.ConstraintLayout.LayoutParams ?: return
+
+        if (useEqualSlots) {
+            val actionCount = if (binding.voiceInputButton.visibility == View.VISIBLE) 4 else 3
+            expandParams.width = 0
+            expandParams.horizontalWeight = 1f
+            expandParams.endToStart = R.id.toolbar_quick_actions_holder
+            expandParams.horizontalChainStyle = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.CHAIN_SPREAD
+            actionsParams.width = 0
+            actionsParams.horizontalWeight = actionCount.toFloat()
+            actionsParams.startToEnd = R.id.toolbar_expand_button
+            actionsParams.endToEnd = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
+        } else {
+            expandParams.width = resources.getDimensionPixelSize(R.dimen.toolbar_touch_target_min)
+            expandParams.horizontalWeight = 0f
+            expandParams.endToStart = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.UNSET
+            actionsParams.width = 0
+            actionsParams.horizontalWeight = 0f
+            actionsParams.startToEnd = R.id.toolbar_expand_button
+            actionsParams.endToEnd = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
+        }
+
+        binding.toolbarExpandButton.layoutParams = expandParams
+        binding.toolbarQuickActionsHolder.layoutParams = actionsParams
+    }
+
     private fun updateSuggestionsToolbarLayout() {
         keyboardViewBinding?.apply {
             if (hasInlineViews()) {
@@ -2052,6 +2383,7 @@ class MyKeyboardView @JvmOverloads constructor(
                 }
             }
         }
+        syncToolbarSlotDistribution()
     }
 
     /**

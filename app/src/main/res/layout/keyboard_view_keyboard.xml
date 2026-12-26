@@ -10,7 +10,6 @@
         android:layout_width="match_parent"
         android:layout_height="@dimen/toolbar_height"
         app:layout_constraintTop_toTopOf="parent"
-        app:layout_constraintBottom_toTopOf="@+id/keyboard_view"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
 
@@ -20,9 +19,13 @@
             android:layout_height="match_parent"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/expand_actions"
-            android:scaleType="centerInside"
+            android:paddingTop="@dimen/toolbar_icon_padding_v"
+            android:paddingBottom="@dimen/toolbar_icon_padding_v"
+            android:scaleType="fitCenter"
             android:src="@drawable/ic_chevron_right_vector"
             app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintEnd_toStartOf="@+id/toolbar_quick_actions_holder"
+            app:layout_constraintHorizontal_chainStyle="packed"
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toTopOf="parent" />
 
@@ -50,7 +53,9 @@
             android:layout_height="match_parent"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/clear_clipboard_data"
-            android:scaleType="centerInside"
+            android:paddingTop="@dimen/toolbar_icon_padding_v"
+            android:paddingBottom="@dimen/toolbar_icon_padding_v"
+            android:scaleType="fitCenter"
             android:src="@drawable/ic_delete_vector"
             android:visibility="gone"
             app:layout_constraintBottom_toBottomOf="parent"
@@ -76,7 +81,8 @@
                 android:layout_weight="1"
                 android:layout_marginStart="@dimen/medium_margin"
                 android:layout_marginEnd="@dimen/normal_margin"
-                android:fillViewport="true">
+                android:fillViewport="true"
+                android:visibility="gone">
 
                 <LinearLayout
                     android:id="@+id/suggestions_items_holder"
@@ -116,10 +122,12 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:minWidth="@dimen/toolbar_touch_target_min"
+                android:minWidth="@dimen/emoji_nav_touch_size"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/switch_to_voice_typing"
-                android:scaleType="centerInside"
+                android:paddingTop="@dimen/toolbar_icon_padding_v"
+                android:paddingBottom="@dimen/toolbar_icon_padding_v"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_microphone_vector" />
 
             <ImageView
@@ -127,10 +135,12 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:minWidth="@dimen/toolbar_touch_target_min"
+                android:minWidth="@dimen/emoji_nav_touch_size"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/emojis"
-                android:scaleType="centerInside"
+                android:paddingTop="@dimen/toolbar_icon_padding_v"
+                android:paddingBottom="@dimen/toolbar_icon_padding_v"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_emoji_emotions_outline_vector" />
 
             <ImageView
@@ -138,10 +148,12 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:minWidth="@dimen/toolbar_touch_target_min"
+                android:minWidth="@dimen/emoji_nav_touch_size"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/clipboard_pinned"
-                android:scaleType="centerInside"
+                android:paddingTop="@dimen/toolbar_icon_padding_v"
+                android:paddingBottom="@dimen/toolbar_icon_padding_v"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_clipboard_vector" />
 
             <ImageView
@@ -149,10 +161,12 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:minWidth="@dimen/toolbar_touch_target_min"
+                android:minWidth="@dimen/emoji_nav_touch_size"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/settings"
-                android:scaleType="centerInside"
+                android:paddingTop="@dimen/toolbar_icon_padding_v"
+                android:paddingBottom="@dimen/toolbar_icon_padding_v"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_settings_cog_vector" />
 
         </LinearLayout>
@@ -175,33 +189,35 @@
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:gravity="center"
+                android:includeFontPadding="false"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:textSize="15sp"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:textSize="14sp"
                 android:background="?android:attr/selectableItemBackground"
                 tools:text="suggestion 1" />
 
             <View
                 android:id="@+id/suggestion_divider_1"
                 android:layout_width="1dp"
-                android:layout_height="20dp"
+                android:layout_height="18dp"
                 android:layout_gravity="center_vertical"
-                android:alpha="0.2"
+                android:alpha="0.25"
                 android:background="?android:attr/textColorPrimary" />
 
             <TextView
                 android:id="@+id/suggestion_center"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_weight="1.2"
+                android:layout_weight="1"
                 android:gravity="center"
+                android:includeFontPadding="false"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:textSize="16sp"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:textSize="14sp"
                 android:textStyle="bold"
                 android:background="?android:attr/selectableItemBackground"
                 tools:text="suggestion 2" />
@@ -209,9 +225,9 @@
             <View
                 android:id="@+id/suggestion_divider_2"
                 android:layout_width="1dp"
-                android:layout_height="20dp"
+                android:layout_height="18dp"
                 android:layout_gravity="center_vertical"
-                android:alpha="0.2"
+                android:alpha="0.25"
                 android:background="?android:attr/textColorPrimary" />
 
             <TextView
@@ -220,11 +236,12 @@
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:gravity="center"
+                android:includeFontPadding="false"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:textSize="15sp"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:textSize="14sp"
                 android:background="?android:attr/selectableItemBackground"
                 tools:text="suggestion 3" />
 
@@ -242,6 +259,117 @@
 
     </androidx.constraintlayout.widget.ConstraintLayout>
 
+    <LinearLayout
+        android:id="@+id/emoji_search_strip_holder"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/emoji_nav_bg"
+        android:orientation="vertical"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="4dp"
+            android:paddingEnd="8dp">
+
+            <ImageView
+                android:id="@+id/emoji_search_back"
+                android:layout_width="@dimen/emoji_nav_touch_size"
+                android:layout_height="@dimen/emoji_nav_touch_size"
+                android:background="@drawable/bg_emoji_category_unselected"
+                android:contentDescription="@string/emojis"
+                android:padding="10dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_arrow_left_vector" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="4dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_emoji_search_pill"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="4dp">
+
+                <ImageView
+                    android:id="@+id/emoji_search_strip_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:importantForAccessibility="no"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_search_vector" />
+
+                <TextView
+                    android:id="@+id/emoji_search_input_text"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:ellipsize="start"
+                    android:gravity="center_vertical"
+                    android:hint="@string/search_emoji"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:singleLine="true"
+                    android:textColor="@color/emoji_category_selected_bg"
+                    android:textColorHint="@color/emoji_section_heading"
+                    android:textSize="14sp" />
+
+                <ImageButton
+                    android:id="@+id/emoji_search_clear"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:background="@drawable/bg_emoji_category_unselected"
+                    android:contentDescription="@string/clear_search"
+                    android:padding="9dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_cross_vector"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/emoji_item_size"
+            android:background="@color/emoji_panel_bg">
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/emoji_search_results_list"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:clipToPadding="false"
+                android:orientation="horizontal"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp" />
+
+            <TextView
+                android:id="@+id/emoji_search_empty"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:text="@string/no_emoji_results"
+                android:textColor="@color/emoji_section_heading"
+                android:textSize="13sp"
+                android:visibility="gone" />
+        </FrameLayout>
+    </LinearLayout>
+
+    <androidx.constraintlayout.widget.Barrier
+        android:id="@+id/top_bar_barrier"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        app:barrierAllowsGoneWidgets="false"
+        app:barrierDirection="bottom"
+        app:constraint_referenced_ids="toolbar_holder,emoji_search_strip_holder" />
+
     <org.fossify.keyboard.views.MyKeyboardView
         android:id="@+id/keyboard_view"
         style="@style/MyKeyboardView"
@@ -249,7 +377,7 @@
         android:layout_height="wrap_content"
         android:minHeight="@dimen/keyboard_view_height"
         android:background="@android:color/transparent"
-        app:layout_constraintTop_toBottomOf="@+id/toolbar_holder"
+        app:layout_constraintTop_toBottomOf="@+id/top_bar_barrier"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent" />
@@ -257,61 +385,112 @@
     <RelativeLayout
         android:id="@+id/emoji_palette_holder"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
+        android:layout_height="@dimen/emoji_panel_total_height"
+        android:background="@color/emoji_panel_bg"
         android:clickable="true"
         android:focusable="true"
         android:visibility="gone"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="@+id/toolbar_holder">
+        app:layout_constraintTop_toTopOf="parent">
 
-        <RelativeLayout
+        <LinearLayout
             android:id="@+id/emoji_palette_top_bar"
             android:layout_width="match_parent"
-            android:layout_height="@dimen/toolbar_height"
+            android:layout_height="@dimen/emoji_nav_bar_height"
             android:layout_alignParentStart="true"
             android:layout_alignParentTop="true"
-            android:gravity="center_vertical">
+            android:background="@color/emoji_nav_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp">
 
             <ImageView
                 android:id="@+id/emoji_palette_close"
-                android:layout_width="@dimen/toolbar_icon_height"
-                android:layout_height="@dimen/toolbar_icon_height"
-                android:layout_centerVertical="true"
-                android:layout_marginStart="@dimen/medium_margin"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
+                android:layout_width="@dimen/emoji_nav_touch_size"
+                android:layout_height="@dimen/emoji_nav_touch_size"
+                android:background="@drawable/bg_emoji_category_unselected"
                 android:contentDescription="@string/emojis"
-                android:padding="@dimen/small_margin"
+                android:padding="10dp"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_arrow_left_vector" />
 
-            <TextView
-                android:id="@+id/emoji_palette_label"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_centerVertical="true"
-                android:layout_marginStart="@dimen/medium_margin"
-                android:layout_toEndOf="@+id/emoji_palette_close"
-                android:ellipsize="end"
-                android:lines="1"
-                android:text="@string/emojis"
-                android:textSize="@dimen/big_text_size" />
+            <HorizontalScrollView
+                android:id="@+id/emoji_categories_scroll"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:fillViewport="true"
+                android:overScrollMode="never"
+                android:scrollbars="none">
 
-        </RelativeLayout>
+                <LinearLayout
+                    android:id="@+id/emoji_categories_strip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal" />
+
+            </HorizontalScrollView>
+
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/emoji_search_bar"
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:layout_below="@+id/emoji_palette_top_bar"
+            android:layout_marginStart="8dp"
+            android:layout_marginTop="2dp"
+            android:layout_marginEnd="8dp"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/bg_emoji_search_pill"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp">
+
+            <ImageView
+                android:id="@+id/emoji_search_icon"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:importantForAccessibility="no"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_search_vector" />
+
+            <TextView
+                android:id="@+id/emoji_search_hint"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_weight="1"
+                android:includeFontPadding="false"
+                android:text="@string/search_emoji"
+                android:textColor="@color/emoji_section_heading"
+                android:textSize="14sp" />
+        </LinearLayout>
 
         <RelativeLayout
             android:id="@+id/emoji_content_holder"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:layout_above="@id/emoji_palette_bottom_bar"
-            android:layout_below="@+id/emoji_palette_top_bar">
+            android:layout_alignParentBottom="true"
+            android:layout_below="@+id/emoji_search_bar"
+            android:background="@color/emoji_panel_bg">
 
             <org.fossify.commons.views.MyRecyclerView
                 android:id="@+id/emojis_list"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:clipToPadding="false"
-                android:padding="@dimen/small_margin"
+                android:paddingStart="4dp"
+                android:paddingTop="0dp"
+                android:paddingEnd="4dp"
+                android:paddingBottom="4dp"
                 android:scrollbars="vertical" />
 
         </RelativeLayout>
@@ -319,43 +498,41 @@
         <RelativeLayout
             android:id="@+id/emoji_palette_bottom_bar"
             android:layout_width="match_parent"
-            android:layout_height="@dimen/toolbar_height"
+            android:layout_height="@dimen/emoji_nav_bar_height"
             android:layout_alignParentStart="true"
             android:layout_alignParentBottom="true"
-            android:gravity="center_vertical">
+            android:background="@color/emoji_nav_bg"
+            android:gravity="center_vertical"
+            android:visibility="gone"
+            android:paddingStart="@dimen/emoji_bottom_nav_padding_h"
+            android:paddingEnd="@dimen/emoji_bottom_nav_padding_h">
 
             <TextView
                 android:id="@+id/emoji_palette_mode_change"
-                android:layout_width="@dimen/emoji_palette_btn_size"
-                android:layout_height="@dimen/emoji_palette_btn_size"
-                android:layout_centerVertical="true"
-                android:layout_marginStart="@dimen/medium_margin"
-                android:background="@drawable/keyboard_key_selector"
-                android:gravity="center"
-                android:text="@string/abc"
-                android:textStyle="bold" />
-
-            <LinearLayout
-                android:id="@+id/emoji_categories_strip"
-                android:layout_width="match_parent"
+                android:layout_width="wrap_content"
                 android:layout_height="match_parent"
-                android:layout_gravity="center"
-                android:layout_marginStart="@dimen/medium_margin"
-                android:layout_marginEnd="@dimen/medium_margin"
-                android:layout_toStartOf="@+id/emoji_palette_backspace"
-                android:layout_toEndOf="@+id/emoji_palette_mode_change"
+                android:layout_alignParentStart="true"
+                android:layout_centerVertical="true"
+                android:background="@drawable/bg_emoji_action_ripple"
                 android:gravity="center"
-                android:orientation="horizontal" />
+                android:includeFontPadding="false"
+                android:minWidth="@dimen/emoji_nav_touch_size"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:text="@string/abc"
+                android:textSize="@dimen/emoji_bottom_abc_text_size"
+                android:textStyle="bold" />
 
             <ImageButton
                 android:id="@+id/emoji_palette_backspace"
-                android:layout_width="@dimen/emoji_palette_btn_size"
-                android:layout_height="@dimen/emoji_palette_btn_size"
+                android:layout_width="@dimen/emoji_nav_touch_size"
+                android:layout_height="@dimen/emoji_nav_touch_size"
                 android:layout_alignParentEnd="true"
                 android:layout_centerVertical="true"
-                android:layout_marginEnd="@dimen/medium_margin"
-                android:background="@drawable/keyboard_key_selector"
+                android:background="@drawable/bg_emoji_category_unselected"
                 android:contentDescription="@string/delete"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_clear_vector" />
 
         </RelativeLayout>

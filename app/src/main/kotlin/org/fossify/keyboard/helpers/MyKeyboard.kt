@@ -63,6 +63,7 @@ class MyKeyboard {
         private const val TAG_KEY = "Key"
         private const val EDGE_LEFT = 0x01
         private const val EDGE_RIGHT = 0x02
+        private val DIGITS_REGEX = Regex("\\d+")
         const val KEYCODE_SHIFT = -1
         const val KEYCODE_MODE_CHANGE = -2
         const val KEYCODE_SYMBOLS_MODE_CHANGE = -3
@@ -426,7 +427,7 @@ class MyKeyboard {
                                 // Removes numbers (i.e 0-9) from the popupCharacters if numbers row is enabled
                                 key.apply {
                                     val hadPopupCharacters = popupCharacters != null
-                                    popupCharacters = popupCharacters?.replace(Regex("\\d+"), "")
+                                    popupCharacters = popupCharacters?.replace(DIGITS_REGEX, "")
                                     if (hadPopupCharacters && popupCharacters.isNullOrEmpty()) {
                                         popupResId = 0
                                     }
@@ -524,6 +525,60 @@ class MyKeyboard {
             mDefaultHorizontalGap = numpadGapX
             mMinWidth = mDisplayWidth
             mHeight = (numpadTopPadding * 2 + 4 * numpadKeyHeight + 3 * numpadGapY)
+            return
+        }
+
+        val isCalculatorPad = activeRows.size == 4 &&
+            activeRows.all { it.mKeys.size in 6..7 } &&
+            allKeys.count { it.label.trim() in digits } >= 10 &&
+            allKeys.any { it.label.trim() == "+" } &&
+            allKeys.any { it.label.trim() == "=" || it.label.trim() == "%" }
+
+        if (isCalculatorPad) {
+            val res = context.resources
+            val keyHeight = (res.getDimension(R.dimen.key_height) * mKeyboardHeightMultiplier).roundToInt()
+            val bottomKeyHeight = (res.getDimension(R.dimen.bottom_key_height) * mKeyboardHeightMultiplier).roundToInt()
+            val rowPitch = (res.getDimension(R.dimen.row_pitch) * mKeyboardHeightMultiplier).roundToInt()
+            val topPadding = (res.getDimension(R.dimen.keyboard_top_padding) * mKeyboardHeightMultiplier).roundToInt()
+            val gapBelowRow4 = (res.getDimension(R.dimen.gap_below_row4) * mKeyboardHeightMultiplier).roundToInt()
+            val sideMargin = minOf(
+                res.getDimension(R.dimen.keyboard_side_padding).roundToInt(),
+                (mDisplayWidth * 0.015f).roundToInt()
+            ).coerceAtLeast(1)
+            val visibleGap = minOf(
+                res.getDimension(R.dimen.key_gap_horizontal).roundToInt(),
+                (mDisplayWidth * 0.016f).roundToInt()
+            ).coerceAtLeast(1)
+
+            var maxBottomY = topPadding
+            for ((rowIndex, row) in activeRows.withIndex()) {
+                val keys = row.mKeys
+                val rowHeight = if (rowIndex == activeRows.lastIndex) bottomKeyHeight else keyHeight
+                row.defaultHeight = rowHeight
+                val rowY = topPadding + rowIndex * rowPitch
+                if (rowY + rowHeight > maxBottomY) maxBottomY = rowY + rowHeight
+
+                val totalXmlW = keys.sumOf { it.width.coerceAtLeast(1) }.toFloat()
+                val usableW = (mDisplayWidth - 2 * sideMargin - (keys.size - 1) * visibleGap).coerceAtLeast(keys.size)
+                var curX = sideMargin.toFloat()
+                for ((keyIndex, key) in keys.withIndex()) {
+                    val keyWF = usableW * (key.width.coerceAtLeast(1) / totalXmlW)
+                    val left = curX.roundToInt()
+                    val right = if (keyIndex == keys.lastIndex) {
+                        mDisplayWidth - sideMargin
+                    } else {
+                        (curX + keyWF).roundToInt()
+                    }
+                    key.x = left
+                    key.width = (right - left).coerceAtLeast(1)
+                    key.y = rowY
+                    key.height = rowHeight
+                    key.gap = if (keyIndex == 0) sideMargin else visibleGap
+                    curX += keyWF + visibleGap
+                }
+            }
+            mMinWidth = mDisplayWidth
+            mHeight = maxBottomY + gapBelowRow4
             return
         }
 

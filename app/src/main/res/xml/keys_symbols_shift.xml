@@ -20,7 +20,7 @@
         <Key
             app:keyEdgeFlags="left"
             app:keyLabel="©" />
-        <Key app:keyLabel="£" />
+        <Key app:keyLabel="$" />
         <Key app:keyLabel="€" />
         <Key app:keyLabel="^" />
         <Key app:keyLabel="®" />

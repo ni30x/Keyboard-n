@@ -22,7 +22,7 @@ import org.fossify.keyboard.models.InputHistorySession
         AttributionCorrection::class,
         ChatMessageDraftEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = true
 )
 abstract class InputHistoryDatabase : RoomDatabase() {
@@ -162,6 +162,14 @@ abstract class InputHistoryDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_input_history_lifecycle_id_end_timestamp_id` ON `input_history` (`lifecycle_id` ASC, `end_timestamp` DESC, `id` DESC)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_input_history_start_timestamp` ON `input_history` (`start_timestamp`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_input_history_end_timestamp` ON `input_history` (`end_timestamp`)")
+            }
+        }
+
         fun getInstance(context: Context): InputHistoryDatabase {
             if (db == null) {
                 synchronized(InputHistoryDatabase::class) {
@@ -179,7 +187,8 @@ abstract class InputHistoryDatabase : RoomDatabase() {
                             MIGRATION_5_6,
                             MIGRATION_6_7,
                             MIGRATION_7_8,
-                            MIGRATION_8_9
+                            MIGRATION_8_9,
+                            MIGRATION_9_10
                         )
                         .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                         .build()

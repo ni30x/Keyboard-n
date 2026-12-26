@@ -15,6 +15,7 @@ import org.fossify.keyboard.models.CalendarDayModel
 
 class CalendarAdapter(
     private var days: List<CalendarDayModel> = emptyList(),
+    private val useDarkSurface: Boolean = false,
     private val onDayClicked: (CalendarDayModel) -> Unit
 ) : RecyclerView.Adapter<CalendarAdapter.ViewHolder>() {
 
@@ -44,8 +45,16 @@ class CalendarAdapter(
 
         fun bind(item: CalendarDayModel) {
             val context = binding.root.context
-            val primaryColor = context.getProperPrimaryColor()
-            val textColor = context.getProperTextColor()
+            val primaryColor = if (useDarkSurface) {
+                ContextCompat.getColor(context, R.color.history_accent_blue)
+            } else {
+                context.getProperPrimaryColor()
+            }
+            val textColor = if (useDarkSurface) {
+                ContextCompat.getColor(context, R.color.history_text_primary)
+            } else {
+                context.getProperTextColor()
+            }
 
             if (!item.isCurrentMonth || item.day <= 0) {
                 binding.dayText.text = if (item.day > 0) item.day.toString() else ""
@@ -70,7 +79,7 @@ class CalendarAdapter(
                 // Circular filled pill for selected day
                 val selectedBg = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(primaryColor)
+                    setColor(if (useDarkSurface) ContextCompat.getColor(context, R.color.history_date_card_active_border) else primaryColor)
                 }
                 binding.dayContainer.background = selectedBg
                 binding.dayText.setTextColor(Color.WHITE)

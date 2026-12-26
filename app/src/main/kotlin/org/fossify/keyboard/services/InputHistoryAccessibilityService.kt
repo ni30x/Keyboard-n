@@ -2,6 +2,7 @@ package org.fossify.keyboard.services
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
@@ -10,6 +11,10 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.security.MessageDigest
+import java.util.Collections
+import org.fossify.commons.extensions.getSharedPrefs
+import org.fossify.keyboard.extensions.safeStorageContext
+import org.fossify.keyboard.helpers.BLOCKED_HISTORY_PACKAGES
 import org.fossify.keyboard.helpers.CaptureDiagnostics
 import org.fossify.keyboard.helpers.CaptureDiagnostics.ContextDetectionSource
 import org.fossify.keyboard.helpers.CaptureDiagnostics.FieldIdentityStatus
@@ -18,6 +23,7 @@ import org.fossify.keyboard.helpers.ImeFieldMetadata
 import org.fossify.keyboard.helpers.InputContextExtractor
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
 import org.fossify.keyboard.helpers.PasswordCaptureService
+import org.fossify.keyboard.helpers.RECORD_INPUT_HISTORY
 import org.fossify.keyboard.helpers.RecipientContext
 import org.fossify.keyboard.helpers.UiNodeSnapshot
 import org.fossify.keyboard.helpers.WindowContextSnapshot
@@ -53,11 +59,102 @@ class InputHistoryAccessibilityService : AccessibilityService() {
         val windowId: Int = -1
     )
 
+    internal data class AccessibilityConfigSnapshot(
+        val recordInputHistory: Boolean,
+        val blockedHistoryPackages: Set<String>
+    )
+
     @Volatile
     private var lastContentScanRealtimeMs: Long = 0L
 
     @Volatile
     private var lastObservedWindowId: Int = -1
+
+    private val configLock = Any()
+
+    @Volatile
+    private var configSnapshot: AccessibilityConfigSnapshot? = null
+
+    @Volatile
+    private var watchedPrefs: SharedPreferences? = null
+
+    @Volatile
+    private var watchedContext: Context? = null
+
+    private val configPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == RECORD_INPUT_HISTORY || key == BLOCKED_HISTORY_PACKAGES) {
+            val ctx = watchedContext ?: applicationContext
+            if (ctx != null) {
+                refreshConfigSnapshot(ctx)
+            } else {
+                configSnapshot = null
+            }
+        }
+    }
+
+    internal fun getConfigSnapshotForTest(): AccessibilityConfigSnapshot? = configSnapshot
+
+    internal fun ensureConfigObserverAndGetSnapshot(context: Context): AccessibilityConfigSnapshot? {
+        val current = configSnapshot
+        if (current != null && watchedPrefs != null) {
+            return current
+        }
+        return registerConfigListenerAndRefresh(context)
+    }
+
+    private fun registerConfigListenerAndRefresh(context: Context): AccessibilityConfigSnapshot? {
+        val appContext = context.applicationContext ?: context
+        synchronized(configLock) {
+            val prefs = try {
+                appContext.safeStorageContext.getSharedPrefs()
+            } catch (_: Exception) {
+                configSnapshot = null
+                return null
+            }
+            if (watchedPrefs !== prefs) {
+                try {
+                    watchedPrefs?.unregisterOnSharedPreferenceChangeListener(configPrefListener)
+                } catch (_: Exception) {
+                }
+                prefs.registerOnSharedPreferenceChangeListener(configPrefListener)
+                watchedPrefs = prefs
+            }
+            watchedContext = appContext
+            return readAndStoreConfigSnapshotLocked(appContext)
+        }
+    }
+
+    private fun refreshConfigSnapshot(context: Context): AccessibilityConfigSnapshot? {
+        synchronized(configLock) {
+            return readAndStoreConfigSnapshotLocked(context)
+        }
+    }
+
+    private fun readAndStoreConfigSnapshotLocked(context: Context): AccessibilityConfigSnapshot? {
+        return try {
+            val config = Config.newInstance(context)
+            val blockedCopy = Collections.unmodifiableSet(HashSet(config.blockedHistoryPackages))
+            AccessibilityConfigSnapshot(
+                recordInputHistory = config.recordInputHistory,
+                blockedHistoryPackages = blockedCopy
+            ).also { configSnapshot = it }
+        } catch (_: Exception) {
+            configSnapshot = null
+            null
+        }
+    }
+
+    private fun unregisterConfigListener() {
+        synchronized(configLock) {
+            try {
+                watchedPrefs?.unregisterOnSharedPreferenceChangeListener(configPrefListener)
+            } catch (_: Exception) {
+            }
+            watchedPrefs = null
+            watchedContext = null
+            configSnapshot = null
+        }
+    }
 
     @Volatile
     private var lastAcceptedFocusEventTimeMs: Long = 0L
@@ -537,6 +634,8 @@ class InputHistoryAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        val appContext = applicationContext ?: this
+        registerConfigListenerAndRefresh(appContext)
         InputHistoryRecordingEngine.setAccessibilityServiceConnected(true)
         CaptureDiagnostics.record(
             CaptureDiagnostics.CaptureDiagnosticEvent(
@@ -556,6 +655,7 @@ class InputHistoryAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        unregisterConfigListener()
         InputHistoryRecordingEngine.setAccessibilityServiceConnected(false)
         CaptureDiagnostics.record(
             CaptureDiagnostics.CaptureDiagnosticEvent(
@@ -573,6 +673,7 @@ class InputHistoryAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        unregisterConfigListener()
         InputHistoryRecordingEngine.setAccessibilityServiceConnected(false)
         super.onDestroy()
     }
@@ -581,12 +682,8 @@ class InputHistoryAccessibilityService : AccessibilityService() {
         if (event == null) return
 
         val appContext = applicationContext ?: this
-        val config = try {
-            Config.newInstance(appContext)
-        } catch (_: Exception) {
-            return
-        }
-        if (!config.recordInputHistory) return
+        val configSnapshot = ensureConfigObserverAndGetSnapshot(appContext) ?: return
+        if (!configSnapshot.recordInputHistory) return
 
         val pkg = event.packageName?.toString()?.trim().orEmpty()
         if (pkg.isEmpty()) return
@@ -597,7 +694,7 @@ class InputHistoryAccessibilityService : AccessibilityService() {
         }
 
         // Fast-path: ignore blocked apps without touching node contents
-        if (pkg in config.blockedHistoryPackages) {
+        if (pkg in configSnapshot.blockedHistoryPackages) {
             InputHistoryRecordingEngine.onAccessibilityBlockedOrSensitive(
                 context = appContext,
                 packageName = pkg,

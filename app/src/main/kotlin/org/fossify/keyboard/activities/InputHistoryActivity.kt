@@ -7,21 +7,33 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.view.View
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.LinearSnapHelper
+import androidx.recyclerview.widget.RecyclerView
 import androidx.transition.AutoTransition
 import androidx.transition.TransitionManager
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,14 +52,17 @@ import org.fossify.commons.extensions.getProperTextColor
 import org.fossify.commons.extensions.lightenColor
 import org.fossify.commons.extensions.toast
 import org.fossify.commons.extensions.viewBinding
-import org.fossify.commons.helpers.NavigationIcon
 import org.fossify.keyboard.R
 import org.fossify.keyboard.adapters.CalendarAdapter
-import org.fossify.keyboard.adapters.TimeBlockedHistoryAdapter
+import org.fossify.keyboard.adapters.HistoryAppGroupCardAdapter
+import org.fossify.keyboard.adapters.HistoryGroupingHelper
+import org.fossify.keyboard.adapters.HistorySummaryCarouselAdapter
+import org.fossify.keyboard.adapters.HistoryTodayTimelineAdapter
 import org.fossify.keyboard.databases.InputHistoryDatabase
 import org.fossify.keyboard.databinding.ActivityInputHistoryBinding
 import org.fossify.keyboard.databinding.DialogClearHistoryPinBinding
 import org.fossify.keyboard.databinding.DialogExportPasswordBinding
+import org.fossify.keyboard.databinding.DialogHistorySessionDetailBinding
 import org.fossify.keyboard.databinding.DialogImportPasswordBinding
 import org.fossify.keyboard.databinding.DialogInputHistorySettingsBinding
 import org.fossify.keyboard.databinding.DialogPasswordCaptureConsentBinding
@@ -60,11 +75,15 @@ import org.fossify.keyboard.helpers.BiometricAuthController
 import org.fossify.keyboard.helpers.EncryptedPasswordVault
 import org.fossify.keyboard.helpers.HistoryBackupManager
 import org.fossify.keyboard.helpers.HistorySecurityManager
+import org.fossify.keyboard.helpers.InputContextDisplayHelper
 import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
 import org.fossify.keyboard.helpers.Material3Palette
 import org.fossify.keyboard.helpers.PasswordCaptureService
+import org.fossify.keyboard.helpers.SessionDeletionUiHelper
+import org.fossify.keyboard.helpers.SessionDeletionUiState
 import org.fossify.keyboard.models.CalendarDayModel
 import org.fossify.keyboard.models.InputHistorySession
+import org.fossify.keyboard.models.SessionWithDeletions
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -80,52 +99,58 @@ class InputHistoryActivity : SimpleActivity() {
 
     private val binding by viewBinding(ActivityInputHistoryBinding::inflate)
 
-    private val timeBlockedAdapter: TimeBlockedHistoryAdapter by lazy {
-        TimeBlockedHistoryAdapter(
+    private val deletionUiState = SessionDeletionUiState()
+    private val detailTimeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val carouselDateFormat = SimpleDateFormat("EEE, MMM d, yyyy", Locale.getDefault())
+    private var activeDetailRefreshCallback: (() -> Unit)? = null
+
+    private var latestBlocksMap: Map<Int, List<SessionWithDeletions>> = emptyMap()
+    private var selectedBlockIndex: Int? = null
+    private var totalCarouselCards: Int = 1
+
+    private val summaryCarouselAdapter: HistorySummaryCarouselAdapter by lazy {
+        HistorySummaryCarouselAdapter(
+            onDateCardClicked = {
+                if (selectedBlockIndex != null) {
+                    selectedBlockIndex = null
+                    renderFilteredBlocksAndGroups()
+                    binding.summaryCarouselRecycler.smoothScrollToPosition(0)
+                } else {
+                    toggleCalendarVisibility()
+                }
+            },
+            onTimeBlockCardClicked = { blockIdx ->
+                selectedBlockIndex = if (selectedBlockIndex == blockIdx) null else blockIdx
+                renderFilteredBlocksAndGroups()
+            }
+        )
+    }
+
+    private val appGroupAdapter: HistoryAppGroupCardAdapter by lazy {
+        HistoryAppGroupCardAdapter(
+            onSessionClicked = { sessionWithDeletions ->
+                showSessionDetailBottomSheet(sessionWithDeletions)
+            },
             onCorrectionRequested = { sessionIds, currentPkg ->
                 val intent = Intent(this, AppPickerActivity::class.java).apply {
                     putExtra("EXTRA_RECORD_IDS", sessionIds.toLongArray())
                     putExtra("EXTRA_CURRENT_PACKAGE", currentPkg)
                 }
                 startActivity(intent)
-            },
-            onDeleteSessionRequested = { session ->
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val deleted = try {
-                        val dao = InputHistoryDatabase.getInstance(applicationContext).inputHistoryDao()
-                        dao.deleteById(session.id)
-                        if (session.is_password_entry && !session.vault_entry_id.isNullOrEmpty()) {
-                            EncryptedPasswordVault.deleteSecret(applicationContext, session.vault_entry_id)
-                        }
-                        true
-                    } catch (_: Exception) {
-                        false
-                    }
-                    withContext(Dispatchers.Main) {
-                        if (deleted) {
-                            if (session.is_password_entry && !session.vault_entry_id.isNullOrEmpty()) {
-                                timeBlockedAdapter.clearRevealedSecret(session.vault_entry_id)
-                            }
-                            val msg = if (!session.duplicate_group_id.isNullOrEmpty()) {
-                                "Duplicate entry deleted"
-                            } else {
-                                "Session deleted"
-                            }
-                            toast(msg)
-                        } else {
-                            toast(R.string.unknown_error_occurred)
-                        }
-                    }
-                }
-            },
-            onRevealPasswordRequested = { session, currentlyRevealed ->
-                handleRevealPasswordClick(session, currentlyRevealed)
-            },
-            onCopyPasswordRequested = { session ->
-                handleCopyPasswordClick(session)
             }
         )
     }
+
+    private val todayTimelineAdapter: HistoryTodayTimelineAdapter by lazy {
+        HistoryTodayTimelineAdapter(
+            onSessionClicked = { sessionWithDeletions ->
+                showSessionDetailBottomSheet(sessionWithDeletions)
+            }
+        )
+    }
+
+    private var isTodayTimelineMode: Boolean = false
+
     private lateinit var calendarAdapter: CalendarAdapter
 
     // Active session dates set for calendar indicators ("$year-$month-$day")
@@ -225,36 +250,109 @@ class InputHistoryActivity : SimpleActivity() {
 
     override fun onResume() {
         super.onResume()
-        setupTopAppBar(binding.inputHistoryAppbar, NavigationIcon.Arrow)
+        applyDarkSystemBars()
         updateAccessibilityStatusBanner()
     }
 
     override fun onDestroy() {
         searchDebounceJob?.cancel()
         pendingExportPassword = ""
-        timeBlockedAdapter.clearRevealedSecrets()
+        activeDetailRefreshCallback = null
+        clearAllRevealedSecrets()
         if (isAuthRequired && !isChangingConfigurations) {
             HistorySecurityManager.isUnlocked = false
         }
         super.onDestroy()
     }
 
+    private fun setRevealedSecret(vaultEntryId: String, plaintext: String?) {
+        appGroupAdapter.setPasswordRevealed(vaultEntryId, plaintext)
+        todayTimelineAdapter.setPasswordRevealed(vaultEntryId, plaintext)
+    }
+
+    private fun clearSingleRevealedSecret(vaultEntryId: String) {
+        appGroupAdapter.clearRevealedSecret(vaultEntryId)
+        todayTimelineAdapter.clearRevealedSecret(vaultEntryId)
+    }
+
+    private fun clearAllRevealedSecrets() {
+        appGroupAdapter.clearRevealedSecrets()
+        todayTimelineAdapter.clearRevealedSecrets()
+    }
+
+    private fun applyDarkSystemBars() {
+        val bg = ContextCompat.getColor(this, R.color.history_bg)
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+    }
+
     private fun initViews() {
+        applyDarkSystemBars()
         binding.apply {
-            setupEdgeToEdge(padBottomSystem = listOf(timeBlockedList))
-            setupMaterialScrollListener(timeBlockedList, inputHistoryAppbar)
+            ViewCompat.setOnApplyWindowInsetsListener(inputHistoryCoordinator) { _, insets ->
+                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                historyMainContent.setPadding(bars.left, bars.top, bars.right, 0)
+                historyLockedContainer.setPadding(bars.left + 28, bars.top, bars.right + 28, bars.bottom)
+                timeBlockedList.setPadding(
+                    timeBlockedList.paddingLeft,
+                    timeBlockedList.paddingTop,
+                    timeBlockedList.paddingRight,
+                    bars.bottom + (24 * resources.displayMetrics.density).toInt()
+                )
+                insets
+            }
 
-            // Setup time-blocked day view recycler
-            timeBlockedList.adapter = timeBlockedAdapter
+            // Header buttons
+            historyBackButton.setOnClickListener { finish() }
+            historySettingsButton.setOnClickListener {
+                if (!isUnlocked) {
+                    authenticateUser(isInitial = false)
+                } else {
+                    showInputHistorySettingsDialog()
+                }
+            }
+            historyMoreButton.setOnClickListener { anchor ->
+                if (!isUnlocked) {
+                    authenticateUser(isInitial = false)
+                } else {
+                    showOverflowPopupMenu(anchor)
+                }
+            }
 
-            // Setup calendar grid (7 columns)
+            // Summary Carousel (horizontal date + 2-hour block cards)
+            val carouselLm = LinearLayoutManager(this@InputHistoryActivity, RecyclerView.HORIZONTAL, false)
+            summaryCarouselRecycler.layoutManager = carouselLm
+            summaryCarouselRecycler.adapter = summaryCarouselAdapter
+            LinearSnapHelper().attachToRecyclerView(summaryCarouselRecycler)
+            summaryCarouselRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    val pos = carouselLm.findFirstCompletelyVisibleItemPosition()
+                        .takeIf { it != RecyclerView.NO_POSITION }
+                        ?: carouselLm.findFirstVisibleItemPosition().takeIf { it != RecyclerView.NO_POSITION }
+                        ?: 0
+                    updateCarouselDots(activeIndex = pos)
+                }
+            })
+
+            // Main grouped app cards list
+            timeBlockedList.adapter = appGroupAdapter
+
+            // Setup calendar grid (7 columns, dark surface)
             calendarGrid.layoutManager = GridLayoutManager(this@InputHistoryActivity, 7)
-            calendarAdapter = CalendarAdapter { dayModel ->
+            calendarAdapter = CalendarAdapter(useDarkSurface = true) { dayModel ->
                 selectedYear = dayModel.year
                 selectedMonth = dayModel.month
                 selectedDay = dayModel.day
                 customDateRange = null
-                filterDateRangeButton.text = getString(R.string.filter_date_range)
+                selectedBlockIndex = null
+                isTodayTimelineMode = false
+                updateTodayTimelineButtonVisualState()
+                filterDateLabel.text = getString(R.string.filter_date_short)
+                updateFilterPillStyle(filterDateRangeButton, false)
                 calendarCard.beGone()
                 updateCalendarDisplay()
                 loadSelectedDaySessions()
@@ -276,48 +374,11 @@ class InputHistoryActivity : SimpleActivity() {
 
             // Quick Day Stepping (< Prev Day, Next Day >)
             selectedDatePrevDay.setOnClickListener {
-                val cal = Calendar.getInstance().apply {
-                    set(Calendar.YEAR, selectedYear)
-                    set(Calendar.MONTH, selectedMonth)
-                    set(Calendar.DAY_OF_MONTH, selectedDay)
-                    add(Calendar.DAY_OF_MONTH, -1)
-                }
-                selectedYear = cal.get(Calendar.YEAR)
-                selectedMonth = cal.get(Calendar.MONTH)
-                selectedDay = cal.get(Calendar.DAY_OF_MONTH)
-                displayedYear = selectedYear
-                displayedMonth = selectedMonth
-                customDateRange = null
-                filterDateRangeButton.text = getString(R.string.filter_date_range)
-                updateCalendarDisplay()
-                loadSelectedDaySessions()
+                stepSelectedDay(-1)
             }
 
             selectedDateNextDay.setOnClickListener {
-                val cal = Calendar.getInstance().apply {
-                    set(Calendar.YEAR, selectedYear)
-                    set(Calendar.MONTH, selectedMonth)
-                    set(Calendar.DAY_OF_MONTH, selectedDay)
-                    add(Calendar.DAY_OF_MONTH, 1)
-                }
-                selectedYear = cal.get(Calendar.YEAR)
-                selectedMonth = cal.get(Calendar.MONTH)
-                selectedDay = cal.get(Calendar.DAY_OF_MONTH)
-                displayedYear = selectedYear
-                displayedMonth = selectedMonth
-                customDateRange = null
-                filterDateRangeButton.text = getString(R.string.filter_date_range)
-                updateCalendarDisplay()
-                loadSelectedDaySessions()
-            }
-
-            // Clicking date title toggles the calendar view
-            selectedDateTitle.setOnClickListener {
-                if (calendarCard.isGone) {
-                    calendarCard.beVisible()
-                } else {
-                    calendarCard.beGone()
-                }
+                stepSelectedDay(1)
             }
 
             // Empty state action button
@@ -326,21 +387,10 @@ class InputHistoryActivity : SimpleActivity() {
                     config.recordInputHistory = true
                     toast("${getString(R.string.record_input_history)}: ON")
                     loadSelectedDaySessions()
-                } else if (searchQuery.isNotEmpty() || selectedAppPackage != null || currentFilterStatuses != null || currentFilterMode != HistoryFilterMode.ALL) {
-                    historySearchInput.text = null
-                    searchQuery = ""
-                    selectedAppPackage = null
-                    filterAppButton.text = getString(R.string.filter_all_apps)
-                    inputHistoryFilterGroup.check(R.id.filter_chip_all)
-                    currentFilterStatuses = null
-                    currentFilterMode = HistoryFilterMode.ALL
-                    loadSelectedDaySessions()
+                } else if (hasActiveFiltersOrSearch()) {
+                    resetAllFilters()
                 } else {
-                    if (calendarCard.isGone) {
-                        calendarCard.beVisible()
-                    } else {
-                        calendarCard.beGone()
-                    }
+                    toggleCalendarVisibility()
                 }
             }
 
@@ -348,14 +398,134 @@ class InputHistoryActivity : SimpleActivity() {
             setupAppFilterButton()
             setupDateRangeFilterButton()
             setupSortButton()
+            setupTodayTimelineButton()
         }
     }
 
+    private fun setupTodayTimelineButton() {
+        binding.todayTimelineButton.setOnClickListener {
+            if (isTodayTimelineMode) {
+                isTodayTimelineMode = false
+                updateTodayTimelineButtonVisualState()
+                renderFilteredBlocksAndGroups()
+            } else {
+                val today = Calendar.getInstance()
+                val dateChanged = displayedYear != today.get(Calendar.YEAR) ||
+                    displayedMonth != today.get(Calendar.MONTH) ||
+                    selectedYear != today.get(Calendar.YEAR) ||
+                    selectedMonth != today.get(Calendar.MONTH) ||
+                    selectedDay != today.get(Calendar.DAY_OF_MONTH) ||
+                    customDateRange != null
+
+                isTodayTimelineMode = true
+                displayedYear = today.get(Calendar.YEAR)
+                displayedMonth = today.get(Calendar.MONTH)
+                selectedYear = displayedYear
+                selectedMonth = displayedMonth
+                selectedDay = today.get(Calendar.DAY_OF_MONTH)
+                customDateRange = null
+                selectedBlockIndex = null
+                binding.calendarCard.beGone()
+                binding.filterDateLabel.text = getString(R.string.filter_date_short)
+                updateFilterPillStyle(binding.filterDateRangeButton, false)
+                updateTodayTimelineButtonVisualState()
+                updateCalendarDisplay()
+
+                if (dateChanged) {
+                    loadSelectedDaySessions()
+                } else {
+                    renderFilteredBlocksAndGroups()
+                }
+            }
+        }
+        updateTodayTimelineButtonVisualState()
+    }
+
+    private fun updateTodayTimelineButtonVisualState() {
+        val active = isTodayTimelineMode
+        binding.todayTimelinePill.setBackgroundResource(
+            if (active) R.drawable.bg_history_filter_pill_active else R.drawable.bg_history_filter_pill
+        )
+        val iconColor = ContextCompat.getColor(
+            this,
+            if (active) R.color.history_accent_blue else R.color.history_text_secondary
+        )
+        val textColor = ContextCompat.getColor(
+            this,
+            if (active) R.color.history_text_primary else R.color.history_text_secondary
+        )
+        binding.todayTimelineIcon.setColorFilter(iconColor)
+        binding.todayTimelineLabel.setTextColor(textColor)
+    }
+
+    private fun hasActiveFiltersOrSearch(): Boolean {
+        return searchQuery.isNotEmpty() ||
+            selectedAppPackage != null ||
+            currentFilterStatuses != null ||
+            currentFilterMode != HistoryFilterMode.ALL ||
+            selectedBlockIndex != null
+    }
+
+    private fun resetAllFilters() {
+        binding.historySearchInput.text = null
+        searchQuery = ""
+        selectedAppPackage = null
+        selectedBlockIndex = null
+        binding.filterAppLabel.text = getString(R.string.filter_all_apps)
+        updateFilterPillStyle(binding.filterAppButton, false)
+        currentFilterStatuses = null
+        currentFilterMode = HistoryFilterMode.ALL
+        updateFilterTabsVisualState()
+        loadSelectedDaySessions()
+    }
+
+    private fun stepSelectedDay(deltaDays: Int) {
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.YEAR, selectedYear)
+            set(Calendar.MONTH, selectedMonth)
+            set(Calendar.DAY_OF_MONTH, selectedDay)
+            add(Calendar.DAY_OF_MONTH, deltaDays)
+        }
+        selectedYear = cal.get(Calendar.YEAR)
+        selectedMonth = cal.get(Calendar.MONTH)
+        selectedDay = cal.get(Calendar.DAY_OF_MONTH)
+        displayedYear = selectedYear
+        displayedMonth = selectedMonth
+        customDateRange = null
+        selectedBlockIndex = null
+        isTodayTimelineMode = false
+        updateTodayTimelineButtonVisualState()
+        binding.filterDateLabel.text = getString(R.string.filter_date_short)
+        updateFilterPillStyle(binding.filterDateRangeButton, false)
+        updateCalendarDisplay()
+        loadSelectedDaySessions()
+    }
+
+    private fun toggleCalendarVisibility() {
+        if (binding.calendarCard.isGone) {
+            binding.calendarCard.beVisible()
+            updateFilterPillStyle(binding.filterDateRangeButton, true)
+        } else {
+            binding.calendarCard.beGone()
+            updateFilterPillStyle(binding.filterDateRangeButton, customDateRange != null)
+        }
+    }
+
+    private fun updateFilterPillStyle(pill: View, active: Boolean) {
+        pill.setBackgroundResource(
+            if (active) R.drawable.bg_history_filter_pill_active else R.drawable.bg_history_filter_pill
+        )
+    }
+
     private fun setupSearchInput() {
+        binding.historySearchClearButton.setOnClickListener {
+            binding.historySearchInput.text = null
+        }
         binding.historySearchInput.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 searchQuery = s?.toString()?.trim() ?: ""
+                binding.historySearchClearButton.beVisibleIf(!s.isNullOrEmpty())
                 searchDebounceJob?.cancel()
                 searchDebounceJob = lifecycleScope.launch {
                     delay(200L)
@@ -391,11 +561,12 @@ class InputHistoryActivity : SimpleActivity() {
                         .setTitle(R.string.filter_all_apps)
                         .setSingleChoiceItems(labels.toTypedArray(), if (checkedIndex >= 0) checkedIndex else 0) { dialog, which ->
                             selectedAppPackage = if (which == 0) null else appItems.getOrNull(which - 1)?.first
-                            binding.filterAppButton.text = if (selectedAppPackage == null) {
+                            binding.filterAppLabel.text = if (selectedAppPackage == null) {
                                 getString(R.string.filter_all_apps)
                             } else {
                                 appItems.getOrNull(which - 1)?.second ?: selectedAppPackage
                             }
+                            updateFilterPillStyle(binding.filterAppButton, selectedAppPackage != null)
                             dialog.dismiss()
                             loadSelectedDaySessions()
                         }
@@ -408,18 +579,14 @@ class InputHistoryActivity : SimpleActivity() {
 
     private fun setupDateRangeFilterButton() {
         binding.filterDateRangeButton.setOnClickListener {
-            if (binding.calendarCard.isGone) {
-                binding.calendarCard.beVisible()
-            } else {
-                binding.calendarCard.beGone()
-            }
+            toggleCalendarVisibility()
         }
     }
 
     private fun setupSortButton() {
         binding.filterSortButton.setOnClickListener {
             isNewestFirst = !isNewestFirst
-            binding.filterSortButton.text = if (isNewestFirst) getString(R.string.sort_newest) else getString(R.string.sort_oldest)
+            binding.filterSortLabel.text = if (isNewestFirst) getString(R.string.sort_newest) else getString(R.string.sort_oldest)
             loadSelectedDaySessions()
         }
     }
@@ -431,13 +598,14 @@ class InputHistoryActivity : SimpleActivity() {
         get() = !isAuthRequired || HistorySecurityManager.isUnlocked
 
     private fun setupOptionsMenu() {
-        binding.inputHistoryToolbar.menu.findItem(R.id.action_chat_message_history)?.isVisible = false
-        binding.inputHistoryToolbar.setOnMenuItemClickListener { menuItem ->
-            if (!isUnlocked) {
-                authenticateUser(isInitial = false)
-                return@setOnMenuItemClickListener true
-            }
+        // Overflow options menu is presented via showOverflowPopupMenu() on historyMoreButton
+    }
 
+    private fun showOverflowPopupMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menuInflater.inflate(R.menu.menu_input_history, popup.menu)
+        popup.menu.findItem(R.id.action_chat_message_history)?.isVisible = false
+        popup.setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
                 R.id.action_settings -> {
                     showInputHistorySettingsDialog()
@@ -492,6 +660,7 @@ class InputHistoryActivity : SimpleActivity() {
                 else -> false
             }
         }
+        popup.show()
     }
 
     private fun showInputHistorySettingsDialog() {
@@ -1009,36 +1178,19 @@ class InputHistoryActivity : SimpleActivity() {
     }
 
     private fun updateAccessibilityStatusBanner() {
-        val showCard = config.recordInputHistory
+        val isActive = AccessibilityRecorderHelper.isRecorderActive(this)
+        val showCard = config.recordInputHistory && !isActive
         binding.accessibilityStatusCard.beVisibleIf(showCard)
         if (!showCard) return
 
-        val isActive = AccessibilityRecorderHelper.isRecorderActive(this)
-        binding.accessibilityStatusTitle.setText(
-            if (isActive) {
-                R.string.accessibility_recorder_active_title
-            } else {
-                R.string.accessibility_recorder_inactive_title
-            }
-        )
-        binding.accessibilityStatusSummary.setText(
-            if (isActive) {
-                R.string.accessibility_recorder_active_summary
-            } else {
-                R.string.accessibility_recorder_inactive_summary
-            }
-        )
-        binding.accessibilityStatusActionButton.setText(
-            if (isActive) {
-                R.string.accessibility_recorder_manage_btn
-            } else {
-                R.string.accessibility_recorder_enable_btn
-            }
-        )
+        binding.accessibilityStatusTitle.setText(R.string.accessibility_recorder_inactive_title)
+        binding.accessibilityStatusSummary.setText(R.string.accessibility_recorder_inactive_summary)
+        binding.accessibilityStatusActionButton.setText(R.string.accessibility_recorder_enable_btn)
     }
 
     private fun lockFeature() {
-        timeBlockedAdapter.clearRevealedSecrets()
+        activeDetailRefreshCallback = null
+        clearAllRevealedSecrets()
         HistorySecurityManager.isUnlocked = false
         sessionsJob?.cancel()
         timestampsJob?.cancel()
@@ -1152,7 +1304,8 @@ class InputHistoryActivity : SimpleActivity() {
         }
 
         if (currentlyRevealed) {
-            timeBlockedAdapter.setPasswordRevealed(vaultId, null)
+            setRevealedSecret(vaultId, null)
+            activeDetailRefreshCallback?.invoke()
             return
         }
 
@@ -1168,9 +1321,232 @@ class InputHistoryActivity : SimpleActivity() {
             if (secret == null) {
                 toast(R.string.password_secret_unavailable)
             } else {
-                timeBlockedAdapter.setPasswordRevealed(vaultId, secret)
+                setRevealedSecret(vaultId, secret)
+                activeDetailRefreshCallback?.invoke()
             }
         }
+    }
+
+    private fun deleteSessionWithOptionalVault(session: InputHistorySession, onDone: (() -> Unit)? = null) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val deleted = try {
+                val dao = InputHistoryDatabase.getInstance(applicationContext).inputHistoryDao()
+                dao.deleteById(session.id)
+                if (session.is_password_entry && !session.vault_entry_id.isNullOrEmpty()) {
+                    EncryptedPasswordVault.deleteSecret(applicationContext, session.vault_entry_id)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+            withContext(Dispatchers.Main) {
+                if (deleted) {
+                    if (session.is_password_entry && !session.vault_entry_id.isNullOrEmpty()) {
+                        clearSingleRevealedSecret(session.vault_entry_id)
+                    }
+                    val msg = if (!session.duplicate_group_id.isNullOrEmpty()) {
+                        "Duplicate entry deleted"
+                    } else {
+                        "Session deleted"
+                    }
+                    toast(msg)
+                    onDone?.invoke()
+                } else {
+                    toast(R.string.unknown_error_occurred)
+                }
+            }
+        }
+    }
+
+    private fun showSessionDetailBottomSheet(sessionWithDeletions: SessionWithDeletions) {
+        val session = sessionWithDeletions.session
+        val deletions = sessionWithDeletions.deletions
+        val sheetDialog = BottomSheetDialog(this)
+        val sheetBinding = DialogHistorySessionDetailBinding.inflate(layoutInflater)
+        sheetDialog.setContentView(sheetBinding.root)
+        (sheetBinding.root.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
+
+        val effectivePkg = session.effective_package_name ?: session.app_package
+        val resolvedLabel = appGroupAdapter.resolvePackageLabel(this, effectivePkg, session.app_label)
+        val icon = appGroupAdapter.resolvePackageIcon(this, effectivePkg)
+        if (icon != null) {
+            sheetBinding.detailAppIcon.imageTintList = null
+            sheetBinding.detailAppIcon.setImageDrawable(icon)
+        } else {
+            sheetBinding.detailAppIcon.setImageResource(R.drawable.ic_apps_vector)
+            sheetBinding.detailAppIcon.setColorFilter(ContextCompat.getColor(this, R.color.history_text_primary))
+        }
+        sheetBinding.detailAppName.text = resolvedLabel
+        sheetBinding.detailAppPackage.text = effectivePkg
+
+        val activityTs = HistoryGroupingHelper.activityTime(sessionWithDeletions)
+        val timeText = detailTimeFormat.format(Date(activityTs))
+        sheetBinding.detailSessionTime.text = if (session.end_timestamp - session.start_timestamp >= 60_000L) {
+            "$timeText (edited)"
+        } else {
+            timeText
+        }
+
+        // Status badge styled for obsidian dark surface
+        val (statusText, statusColorHex, statusBgHex) = when (session.status) {
+            InputHistoryRecordingEngine.STATUS_SENT, "0", "COMPLETED" -> Triple("SENT", "#4ADE80", "#1F4ADE80")
+            InputHistoryRecordingEngine.STATUS_LEFT_FIELD -> Triple("LEFT FIELD", "#6FA3FF", "#1F6FA3FF")
+            InputHistoryRecordingEngine.STATUS_DISCARDED, "1" -> Triple("DISCARDED", "#FB923C", "#22FB923C")
+            InputHistoryRecordingEngine.STATUS_CLEARED_UNKNOWN -> Triple("UNCLEAR", "#969CA8", "#20969CA8")
+            InputHistoryRecordingEngine.STATUS_RECOVERED -> Triple("RECOVERED", "#C084FC", "#22C084FC")
+            InputHistoryRecordingEngine.STATUS_DRAFT -> Triple("DRAFT", "#FACC15", "#22FACC15")
+            InputHistoryRecordingEngine.STATUS_SEND_FAILED_SUSPECTED -> Triple("FAILED", "#F87171", "#22F87171")
+            InputHistoryRecordingEngine.STATUS_SUBMITTED_QUERY -> Triple("QUERY", "#2DD4BF", "#202DD4BF")
+            InputHistoryRecordingEngine.STATUS_RETRY_SUSPECTED -> Triple("RETRY", "#FACC15", "#22FACC15")
+            else -> Triple(session.status, "#969CA8", "#20969CA8")
+        }
+        sheetBinding.detailStatusBadge.text = statusText
+        sheetBinding.detailStatusBadge.setTextColor(Color.parseColor(statusColorHex))
+        sheetBinding.detailStatusBadge.background = GradientDrawable().apply {
+            cornerRadius = 18f
+            setColor(Color.parseColor(statusBgHex))
+            setStroke(1, Color.parseColor(statusColorHex))
+        }
+
+        // Snapshot / Checkpoint badge
+        when (session.record_kind) {
+            InputHistoryRecordingEngine.RECORD_KIND_SNAPSHOT -> {
+                sheetBinding.detailSnapshotBadge.visibility = View.VISIBLE
+                sheetBinding.detailSnapshotBadge.text = "SNAPSHOT"
+                sheetBinding.detailSnapshotBadge.setTextColor(ContextCompat.getColor(this, R.color.history_text_secondary))
+                sheetBinding.detailSnapshotBadge.background = GradientDrawable().apply {
+                    cornerRadius = 16f
+                    setColor(Color.parseColor("#1F969CA8"))
+                    setStroke(1, Color.parseColor("#737985"))
+                }
+            }
+            InputHistoryRecordingEngine.RECORD_KIND_CHECKPOINT -> {
+                sheetBinding.detailSnapshotBadge.visibility = View.VISIBLE
+                sheetBinding.detailSnapshotBadge.text = "CHECKPOINT"
+                sheetBinding.detailSnapshotBadge.setTextColor(ContextCompat.getColor(this, R.color.history_accent_purple))
+                sheetBinding.detailSnapshotBadge.background = GradientDrawable().apply {
+                    cornerRadius = 16f
+                    setColor(Color.parseColor("#22C084FC"))
+                    setStroke(1, Color.parseColor("#C084FC"))
+                }
+            }
+            else -> sheetBinding.detailSnapshotBadge.visibility = View.GONE
+        }
+
+        // Lifecycle chain label
+        val lid = session.lifecycle_id
+        if (!lid.isNullOrEmpty() && lid != "legacy") {
+            val shortId = if (lid.length > 8) lid.take(8) else lid
+            sheetBinding.detailLifecycleText.visibility = View.VISIBLE
+            sheetBinding.detailLifecycleText.text = if (session.retry_of != null) {
+                "↳ Lifecycle #$shortId (retry of #${session.retry_of})"
+            } else {
+                "↳ Lifecycle #$shortId"
+            }
+        } else {
+            sheetBinding.detailLifecycleText.visibility = View.GONE
+        }
+
+        // Context summary
+        val ctxSummary = InputContextDisplayHelper.formatSessionContext(this, session)
+        if (ctxSummary != null) {
+            sheetBinding.detailContextSummary.visibility = View.VISIBLE
+            sheetBinding.detailContextSummary.text = ctxSummary
+        } else {
+            sheetBinding.detailContextSummary.visibility = View.GONE
+        }
+
+        // Duplicate badge & delete label
+        val isDuplicate = !session.duplicate_group_id.isNullOrEmpty()
+        if (isDuplicate) {
+            sheetBinding.detailDuplicateBadge.visibility = View.VISIBLE
+            sheetBinding.detailDuplicateBadge.setTextColor(ContextCompat.getColor(this, R.color.history_accent_purple))
+            sheetBinding.detailDuplicateBadge.background = GradientDrawable().apply {
+                cornerRadius = 16f
+                setColor(Color.parseColor("#22C084FC"))
+                setStroke(1, Color.parseColor("#C084FC"))
+            }
+            sheetBinding.detailBtnDelete.text = getString(R.string.history_delete_duplicate)
+        } else {
+            sheetBinding.detailDuplicateBadge.visibility = View.GONE
+            sheetBinding.detailBtnDelete.text = getString(R.string.history_delete_session)
+        }
+
+        // Content & password or deletions ledger binding
+        val bindContentState: () -> Unit = {
+            if (session.is_password_entry) {
+                sheetBinding.detailDeletionsBadge.text = getString(R.string.history_no_edits)
+                sheetBinding.detailBtnToggleDeleted.visibility = View.GONE
+                sheetBinding.detailPasswordBadge.visibility = View.VISIBLE
+                sheetBinding.detailPasswordBadge.setTextColor(ContextCompat.getColor(this, R.color.history_accent_pink))
+                sheetBinding.detailPasswordBadge.background = GradientDrawable().apply {
+                    cornerRadius = 16f
+                    setColor(Color.parseColor("#22F472B6"))
+                    setStroke(1, Color.parseColor("#F472B6"))
+                }
+                sheetBinding.detailPasswordActions.visibility = View.VISIBLE
+
+                val revealed = appGroupAdapter.getRevealedSecret(session.vault_entry_id)
+                val isRevealed = revealed != null
+                sheetBinding.detailBtnShowPassword.setText(if (isRevealed) R.string.hide_password else R.string.show_password)
+                sheetBinding.detailBtnShowPassword.setIconResource(
+                    if (isRevealed) R.drawable.ic_visibility_off_vector else R.drawable.ic_visibility_vector
+                )
+                sheetBinding.detailContentText.setTextIsSelectable(isRevealed)
+                sheetBinding.detailContentText.text = revealed ?: HistorySecurityManager.MASKED_PASSWORD_PLACEHOLDER
+                sheetBinding.detailBtnShowPassword.setOnClickListener {
+                    handleRevealPasswordClick(session, isRevealed)
+                }
+                sheetBinding.detailBtnCopyPassword.setOnClickListener {
+                    handleCopyPasswordClick(session)
+                }
+            } else {
+                sheetBinding.detailPasswordBadge.visibility = View.GONE
+                sheetBinding.detailPasswordActions.visibility = View.GONE
+                SessionDeletionUiHelper.bindNonPasswordSession(
+                    views = SessionDeletionUiHelper.Views(
+                        deletionsCountView = sheetBinding.detailDeletionsBadge,
+                        contentTextView = sheetBinding.detailContentText,
+                        toggleShowDeletedButton = sheetBinding.detailBtnToggleDeleted
+                    ),
+                    session = session,
+                    deletions = deletions,
+                    uiState = deletionUiState,
+                    onRequestRebind = { activeDetailRefreshCallback?.invoke() }
+                )
+            }
+        }
+        activeDetailRefreshCallback = bindContentState
+        bindContentState()
+
+        // Attribution correction button
+        sheetBinding.detailBtnChangeApp.text = if (session.attribution_confidence < 0.5f) {
+            getString(R.string.assign_app)
+        } else {
+            getString(R.string.change_app)
+        }
+        sheetBinding.detailBtnChangeApp.setOnClickListener {
+            sheetDialog.dismiss()
+            if (session.id != 0L) {
+                val intent = Intent(this, AppPickerActivity::class.java).apply {
+                    putExtra("EXTRA_RECORD_IDS", longArrayOf(session.id))
+                    putExtra("EXTRA_CURRENT_PACKAGE", effectivePkg)
+                }
+                startActivity(intent)
+            }
+        }
+
+        // Delete button
+        sheetBinding.detailBtnDelete.setOnClickListener {
+            deleteSessionWithOptionalVault(session) {
+                sheetDialog.dismiss()
+            }
+        }
+
+        sheetDialog.setOnDismissListener {
+            activeDetailRefreshCallback = null
+        }
+        sheetDialog.show()
     }
 
     private fun handleCopyPasswordClick(session: InputHistorySession) {
@@ -1247,7 +1623,7 @@ class InputHistoryActivity : SimpleActivity() {
                 lifecycleScope.launch(Dispatchers.IO) {
                     PasswordCaptureService.clearAllCapturedPasswords(applicationContext)
                     withContext(Dispatchers.Main) {
-                        timeBlockedAdapter.clearRevealedSecrets()
+                        clearAllRevealedSecrets()
                         toast(R.string.captured_passwords_cleared)
                         observeAllSessionDates()
                         loadSelectedDaySessions()
@@ -1439,7 +1815,7 @@ class InputHistoryActivity : SimpleActivity() {
 
             withContext(Dispatchers.Main) {
                 if (cleared) {
-                    timeBlockedAdapter.clearRevealedSecrets()
+                    clearAllRevealedSecrets()
                     toast(R.string.history_permanently_cleared)
                     sessionDatesSet.clear()
                     updateCalendarDisplay()
@@ -1484,6 +1860,8 @@ class InputHistoryActivity : SimpleActivity() {
                 selectedYear = displayedYear
                 selectedMonth = displayedMonth
                 selectedDay = today.get(Calendar.DAY_OF_MONTH)
+                isTodayTimelineMode = false
+                updateTodayTimelineButtonVisualState()
                 updateCalendarDisplay()
                 loadSelectedDaySessions()
             }
@@ -1492,61 +1870,160 @@ class InputHistoryActivity : SimpleActivity() {
     }
 
     private fun setupFilterChips() {
-        binding.inputHistoryFilterGroup.setOnCheckedStateChangeListener { _, checkedIds ->
-            when {
-                checkedIds.contains(R.id.filter_chip_sent) -> {
-                    currentFilterMode = HistoryFilterMode.STATUSES
-                    currentFilterStatuses = listOf(
-                        InputHistoryRecordingEngine.STATUS_SENT,
-                        InputHistoryRecordingEngine.STATUS_LEFT_FIELD,
-                        "0",
-                        "COMPLETED"
-                    )
-                }
-                checkedIds.contains(R.id.filter_chip_discarded) -> {
-                    currentFilterMode = HistoryFilterMode.STATUSES
-                    currentFilterStatuses = listOf(
-                        InputHistoryRecordingEngine.STATUS_DISCARDED,
-                        "1"
-                    )
-                }
-                checkedIds.contains(R.id.filter_chip_unclear) -> {
-                    currentFilterMode = HistoryFilterMode.STATUSES
-                    currentFilterStatuses = listOf(
-                        InputHistoryRecordingEngine.STATUS_CLEARED_UNKNOWN
-                    )
-                }
-                checkedIds.contains(R.id.filter_chip_failed_suspected) -> {
-                    currentFilterMode = HistoryFilterMode.STATUSES
-                    currentFilterStatuses = listOf(
-                        InputHistoryRecordingEngine.STATUS_SEND_FAILED_SUSPECTED
-                    )
-                }
-                checkedIds.contains(R.id.filter_chip_query) -> {
-                    currentFilterMode = HistoryFilterMode.STATUSES
-                    currentFilterStatuses = listOf(
-                        InputHistoryRecordingEngine.STATUS_SUBMITTED_QUERY
-                    )
-                }
-                checkedIds.contains(R.id.filter_chip_recover) -> {
-                    currentFilterMode = HistoryFilterMode.RECOVER
-                    currentFilterStatuses = null
-                }
-                checkedIds.contains(R.id.filter_chip_retries) -> {
-                    currentFilterMode = HistoryFilterMode.RETRIES
-                    currentFilterStatuses = null
-                }
-                checkedIds.contains(R.id.filter_chip_duplicates) -> {
-                    currentFilterMode = HistoryFilterMode.DUPLICATES
-                    currentFilterStatuses = null
-                }
-                else -> {
+        binding.apply {
+            segTabAll.setOnClickListener {
+                currentFilterMode = HistoryFilterMode.ALL
+                currentFilterStatuses = null
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
+            }
+            segTabSent.setOnClickListener {
+                currentFilterMode = HistoryFilterMode.STATUSES
+                currentFilterStatuses = listOf(
+                    InputHistoryRecordingEngine.STATUS_SENT,
+                    InputHistoryRecordingEngine.STATUS_LEFT_FIELD,
+                    "0",
+                    "COMPLETED"
+                )
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
+            }
+            segTabDiscarded.setOnClickListener {
+                currentFilterMode = HistoryFilterMode.STATUSES
+                currentFilterStatuses = listOf(
+                    InputHistoryRecordingEngine.STATUS_DISCARDED,
+                    "1"
+                )
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
+            }
+            segTabUnclear.setOnClickListener {
+                currentFilterMode = HistoryFilterMode.STATUSES
+                currentFilterStatuses = listOf(InputHistoryRecordingEngine.STATUS_CLEARED_UNKNOWN)
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
+            }
+            segTabFailed.setOnClickListener {
+                currentFilterMode = HistoryFilterMode.STATUSES
+                currentFilterStatuses = listOf(InputHistoryRecordingEngine.STATUS_SEND_FAILED_SUSPECTED)
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
+            }
+
+            extraFilterQuery.setOnClickListener {
+                if (currentFilterMode == HistoryFilterMode.STATUSES &&
+                    currentFilterStatuses == listOf(InputHistoryRecordingEngine.STATUS_SUBMITTED_QUERY)
+                ) {
                     currentFilterMode = HistoryFilterMode.ALL
                     currentFilterStatuses = null
+                } else {
+                    currentFilterMode = HistoryFilterMode.STATUSES
+                    currentFilterStatuses = listOf(InputHistoryRecordingEngine.STATUS_SUBMITTED_QUERY)
                 }
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
             }
-            loadSelectedDaySessions()
+            extraFilterRecover.setOnClickListener {
+                currentFilterMode = if (currentFilterMode == HistoryFilterMode.RECOVER) {
+                    HistoryFilterMode.ALL
+                } else {
+                    HistoryFilterMode.RECOVER
+                }
+                currentFilterStatuses = null
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
+            }
+            extraFilterRetries.setOnClickListener {
+                currentFilterMode = if (currentFilterMode == HistoryFilterMode.RETRIES) {
+                    HistoryFilterMode.ALL
+                } else {
+                    HistoryFilterMode.RETRIES
+                }
+                currentFilterStatuses = null
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
+            }
+            extraFilterDuplicates.setOnClickListener {
+                currentFilterMode = if (currentFilterMode == HistoryFilterMode.DUPLICATES) {
+                    HistoryFilterMode.ALL
+                } else {
+                    HistoryFilterMode.DUPLICATES
+                }
+                currentFilterStatuses = null
+                selectedBlockIndex = null
+                updateFilterTabsVisualState()
+                loadSelectedDaySessions()
+            }
         }
+        updateFilterTabsVisualState()
+    }
+
+    private fun updateFilterTabsVisualState() {
+        val activeSegIndex = when {
+            currentFilterMode == HistoryFilterMode.ALL -> 0
+            currentFilterMode == HistoryFilterMode.STATUSES &&
+                currentFilterStatuses?.contains(InputHistoryRecordingEngine.STATUS_SENT) == true -> 1
+            currentFilterMode == HistoryFilterMode.STATUSES &&
+                currentFilterStatuses?.contains(InputHistoryRecordingEngine.STATUS_DISCARDED) == true -> 2
+            currentFilterMode == HistoryFilterMode.STATUSES &&
+                currentFilterStatuses?.contains(InputHistoryRecordingEngine.STATUS_CLEARED_UNKNOWN) == true -> 3
+            currentFilterMode == HistoryFilterMode.STATUSES &&
+                currentFilterStatuses?.contains(InputHistoryRecordingEngine.STATUS_SEND_FAILED_SUSPECTED) == true -> 4
+            else -> -1
+        }
+
+        val tabs = listOf(
+            binding.segTabAll,
+            binding.segTabSent,
+            binding.segTabDiscarded,
+            binding.segTabUnclear,
+            binding.segTabFailed
+        )
+        tabs.forEachIndexed { idx, tab ->
+            val isActive = idx == activeSegIndex
+            if (isActive) {
+                tab.setBackgroundResource(R.drawable.bg_history_segmented_active)
+                tab.setTypeface(null, android.graphics.Typeface.BOLD)
+                tab.setTextColor(ContextCompat.getColor(this, R.color.history_text_primary))
+            } else {
+                tab.background = null
+                tab.setTypeface(null, android.graphics.Typeface.NORMAL)
+                tab.setTextColor(ContextCompat.getColor(this, R.color.history_text_primary))
+            }
+        }
+
+        val divs = listOf(binding.segDiv1, binding.segDiv2, binding.segDiv3, binding.segDiv4)
+        divs.forEachIndexed { idx, div ->
+            val adjacentToActive = activeSegIndex == idx || activeSegIndex == idx + 1
+            div.visibility = if (adjacentToActive) View.INVISIBLE else View.VISIBLE
+        }
+
+        val isQuery = currentFilterMode == HistoryFilterMode.STATUSES &&
+            currentFilterStatuses?.contains(InputHistoryRecordingEngine.STATUS_SUBMITTED_QUERY) == true
+        setSecondaryPillActive(binding.extraFilterQuery, isQuery)
+        setSecondaryPillActive(binding.extraFilterRecover, currentFilterMode == HistoryFilterMode.RECOVER)
+        setSecondaryPillActive(binding.extraFilterRetries, currentFilterMode == HistoryFilterMode.RETRIES)
+        setSecondaryPillActive(binding.extraFilterDuplicates, currentFilterMode == HistoryFilterMode.DUPLICATES)
+    }
+
+    private fun setSecondaryPillActive(view: TextView, active: Boolean) {
+        view.setBackgroundResource(
+            if (active) R.drawable.bg_history_filter_pill_active else R.drawable.bg_history_filter_pill
+        )
+        view.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (active) R.color.history_text_primary else R.color.history_text_secondary
+            )
+        )
     }
 
     /**
@@ -1741,42 +2218,136 @@ class InputHistoryActivity : SimpleActivity() {
                     }
                 }
 
-                timeBlockedAdapter.setSessions(filtered, isNewestFirst)
-
-                val count = filtered.size
-                binding.selectedDateSummary.text = when (count) {
-                    0 -> "0 sessions"
-                    1 -> "1 session"
-                    else -> "$count sessions"
+                latestBlocksMap = HistoryGroupingHelper.groupByTwoHourBlocks(filtered, isNewestFirst)
+                if (selectedBlockIndex != null && !latestBlocksMap.containsKey(selectedBlockIndex)) {
+                    selectedBlockIndex = null
                 }
+                renderFilteredBlocksAndGroups()
+            }
+        }
+    }
 
-                binding.timeBlockedList.beVisibleIf(filtered.isNotEmpty())
-                binding.inputHistoryPlaceholderContainer.beVisibleIf(filtered.isEmpty())
+    private fun currentCarouselDateLabel(): String {
+        return if (customDateRange != null) {
+            val fmt = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
+            "${fmt.format(Date(customDateRange!!.first))} – ${fmt.format(Date(customDateRange!!.second))}"
+        } else {
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.YEAR, selectedYear)
+                set(Calendar.MONTH, selectedMonth)
+                set(Calendar.DAY_OF_MONTH, selectedDay)
+            }
+            carouselDateFormat.format(cal.time)
+        }
+    }
 
-                if (filtered.isEmpty()) {
-                    if (!config.recordInputHistory) {
-                        binding.emptyStateIcon.setImageResource(R.drawable.ic_access_time_vector)
-                        binding.emptyStateTitle.text = getString(R.string.recording_paused)
-                        binding.inputHistoryPlaceholder.text = getString(R.string.recording_paused_desc)
-                        binding.emptyStateActionButton.beVisible()
-                        binding.emptyStateActionButton.text = getString(R.string.enable_recording)
-                        binding.emptyStateActionButton.setIconResource(R.drawable.ic_keyboard_vector)
-                    } else if (searchQuery.isNotEmpty() || selectedAppPackage != null || currentFilterStatuses != null || currentFilterMode != HistoryFilterMode.ALL) {
-                        binding.emptyStateIcon.setImageResource(R.drawable.ic_search_vector)
-                        binding.emptyStateTitle.text = getString(R.string.no_sessions_found_title)
-                        binding.inputHistoryPlaceholder.text = "No sessions matched your active search or filters."
-                        binding.emptyStateActionButton.beVisible()
-                        binding.emptyStateActionButton.text = getString(R.string.reset_filters)
-                        binding.emptyStateActionButton.setIconResource(R.drawable.ic_apps_vector)
-                    } else {
-                        binding.emptyStateIcon.setImageResource(R.drawable.ic_access_time_vector)
-                        binding.emptyStateTitle.text = getString(R.string.no_sessions_found_title)
-                        binding.inputHistoryPlaceholder.text = getString(R.string.no_sessions_on_date)
-                        binding.emptyStateActionButton.beVisible()
-                        binding.emptyStateActionButton.text = getString(R.string.open_calendar)
-                        binding.emptyStateActionButton.setIconResource(R.drawable.ic_calendar_vector)
-                    }
+    private fun renderFilteredBlocksAndGroups() {
+        val dateLabel = currentCarouselDateLabel()
+        val cards = HistoryGroupingHelper.buildSummaryCards(
+            dateLabel = dateLabel,
+            blocks = latestBlocksMap,
+            selectedBlockIndex = selectedBlockIndex
+        )
+        totalCarouselCards = cards.size
+        summaryCarouselAdapter.submitList(cards)
+
+        val activeDotIdx = if (selectedBlockIndex == null) {
+            0
+        } else {
+            val idx = latestBlocksMap.keys.indexOf(selectedBlockIndex)
+            if (idx >= 0) idx + 1 else 0
+        }
+        updateCarouselDots(activeIndex = activeDotIdx)
+
+        val visibleSessions = if (selectedBlockIndex == null) {
+            latestBlocksMap.values.flatten()
+        } else {
+            latestBlocksMap[selectedBlockIndex].orEmpty()
+        }
+        val isEmpty: Boolean
+        if (isTodayTimelineMode) {
+            if (binding.timeBlockedList.adapter !== todayTimelineAdapter) {
+                binding.timeBlockedList.adapter = todayTimelineAdapter
+            }
+            todayTimelineAdapter.submitSessions(visibleSessions, isNewestFirst)
+            isEmpty = visibleSessions.isEmpty()
+        } else {
+            if (binding.timeBlockedList.adapter !== appGroupAdapter) {
+                binding.timeBlockedList.adapter = appGroupAdapter
+            }
+            val appGroups = HistoryGroupingHelper.buildAppGroups(visibleSessions, isNewestFirst)
+            appGroupAdapter.submitGroups(appGroups)
+            isEmpty = appGroups.isEmpty()
+        }
+        binding.timeBlockedList.beVisibleIf(!isEmpty)
+        binding.inputHistoryPlaceholderContainer.beVisibleIf(isEmpty)
+
+        if (isEmpty) {
+            if (!config.recordInputHistory) {
+                binding.emptyStateIcon.setImageResource(R.drawable.ic_access_time_vector)
+                binding.emptyStateTitle.text = getString(R.string.recording_paused)
+                binding.inputHistoryPlaceholder.text = getString(R.string.recording_paused_desc)
+                binding.emptyStateActionButton.beVisible()
+                binding.emptyStateActionButton.text = getString(R.string.enable_recording)
+                binding.emptyStateActionButton.setIconResource(R.drawable.ic_keyboard_vector)
+            } else if (hasActiveFiltersOrSearch()) {
+                binding.emptyStateIcon.setImageResource(R.drawable.ic_search_vector)
+                binding.emptyStateTitle.text = getString(R.string.no_sessions_found_title)
+                binding.inputHistoryPlaceholder.text = "No sessions matched your active search or filters."
+                binding.emptyStateActionButton.beVisible()
+                binding.emptyStateActionButton.text = getString(R.string.reset_filters)
+                binding.emptyStateActionButton.setIconResource(R.drawable.ic_apps_vector)
+            } else {
+                binding.emptyStateIcon.setImageResource(R.drawable.ic_access_time_vector)
+                binding.emptyStateTitle.text = getString(R.string.no_sessions_found_title)
+                binding.inputHistoryPlaceholder.text = getString(
+                    if (isTodayTimelineMode) R.string.no_sessions_today else R.string.no_sessions_on_date
+                )
+                binding.emptyStateActionButton.beVisible()
+                binding.emptyStateActionButton.text = getString(R.string.open_calendar)
+                binding.emptyStateActionButton.setIconResource(R.drawable.ic_calendar_vector)
+            }
+        }
+    }
+
+    private fun updateCarouselDots(activeIndex: Int) {
+        val container = binding.carouselDotsContainer
+        val dotCount = totalCarouselCards.coerceIn(1, 7)
+        if (dotCount <= 1) {
+            container.removeAllViews()
+            container.visibility = View.INVISIBLE
+            return
+        }
+        container.visibility = View.VISIBLE
+        val density = resources.displayMetrics.density
+        val activeDot = activeIndex.coerceIn(0, dotCount - 1)
+        if (container.childCount != dotCount) {
+            container.removeAllViews()
+            repeat(dotCount) {
+                val dot = View(this)
+                val lp = LinearLayout.LayoutParams(
+                    (6 * density).toInt(),
+                    (6 * density).toInt()
+                ).apply {
+                    marginStart = (4 * density).toInt()
+                    marginEnd = (4 * density).toInt()
                 }
+                dot.layoutParams = lp
+                container.addView(dot)
+            }
+        }
+        for (i in 0 until container.childCount) {
+            val dot = container.getChildAt(i)
+            val isActive = i == activeDot
+            dot.setBackgroundResource(
+                if (isActive) R.drawable.bg_history_dot_active else R.drawable.bg_history_dot_inactive
+            )
+            val sizePx = ((if (isActive) 7f else 6f) * density).toInt()
+            val lp = dot.layoutParams as LinearLayout.LayoutParams
+            if (lp.width != sizePx || lp.height != sizePx) {
+                lp.width = sizePx
+                lp.height = sizePx
+                dot.layoutParams = lp
             }
         }
     }

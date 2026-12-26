@@ -1,4 +1,57 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="key_press_color">#11ffffff</color>
+
+    <!-- Input History redesigned dark palette -->
+    <color name="history_bg">#0B0C0E</color>
+    <color name="history_surface_card">#17191E</color>
+    <color name="history_surface_card_border">#282B34</color>
+    <color name="history_surface_inset">#111318</color>
+    <color name="history_surface_circle_filled">#24272F</color>
+    <color name="history_surface_circle_outline">#3A3F4B</color>
+    <color name="history_surface_search">#1E2127</color>
+    <color name="history_surface_pill">#20232A</color>
+    <color name="history_surface_pill_active">#2B364B</color>
+    <color name="history_surface_pill_border">#2E323C</color>
+    <color name="history_surface_pill_active_border">#4B628A</color>
+    <color name="history_surface_segmented_bg">#121418</color>
+    <color name="history_surface_segmented_border">#2E323C</color>
+    <color name="history_surface_segmented_active">#4A4E57</color>
+    <color name="history_date_card_active">#1E2738</color>
+    <color name="history_date_card_active_border">#324361</color>
+    <color name="history_date_card_idle">#171C27</color>
+    <color name="history_date_card_idle_border">#272E3F</color>
+    <color name="history_block_card_idle">#363A43</color>
+    <color name="history_block_card_idle_border">#464B57</color>
+    <color name="history_block_card_active">#253349</color>
+    <color name="history_block_card_active_border">#526B94</color>
+    <color name="history_divider">#252932</color>
+    <color name="history_pipe_divider">#3C414D</color>
+    <color name="history_icon_tile_bg">#101217</color>
+    <color name="history_text_primary">#FFFFFF</color>
+    <color name="history_text_secondary">#969CA8</color>
+    <color name="history_text_muted">#737985</color>
+    <color name="history_dot_active">#FFFFFF</color>
+    <color name="history_dot_inactive">#4E525D</color>
+    <color name="history_accent_blue">#6FA3FF</color>
+    <color name="history_accent_green">#4ADE80</color>
+    <color name="history_accent_orange">#FB923C</color>
+    <color name="history_accent_red">#F87171</color>
+    <color name="history_accent_purple">#C084FC</color>
+    <color name="history_accent_pink">#F472B6</color>
+    <color name="history_accent_teal">#2DD4BF</color>
+
+    <!-- Gboard visual matching palette -->
+    <color name="emoji_panel_bg">#1A1A1A</color>
+    <color name="emoji_nav_bg">#1A1A1A</color>
+    <color name="emoji_category_selected_bg">#F1F3F4</color>
+    <color name="emoji_category_selected_icon">#202124</color>
+    <color name="emoji_category_unselected_icon">#9AA0A6</color>
+    <color name="emoji_category_ripple">#33FFFFFF</color>
+    <color name="emoji_section_heading">#9AA0A6</color>
+    <color name="emoji_search_bg">#2F2F2F</color>
+    <color name="key_popup_bg">#393939</color>
+    <color name="action_key_bg_dark">#4C4C4C</color>
+    <color name="action_key_bg_dark_pressed">#5E5E5E</color>
+    <color name="action_key_icon_dark">#E8EAED</color>
 </resources>

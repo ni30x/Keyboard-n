@@ -58,7 +58,7 @@
     <string name="show_language_switch_key">Show language switch key</string>
     <!-- Emojis -->
     <string name="emojis">Emojis</string>
-    <string name="recently_used">Recently used</string>
+    <string name="recently_used">Recent emoji</string>
     <string name="smileys_and_emotions">Smileys and emotions</string>
     <string name="people_and_body">People and body</string>
     <string name="animals_and_nature">Animals and nature</string>
@@ -68,6 +68,9 @@
     <string name="objects">Objects</string>
     <string name="symbols">Symbols</string>
     <string name="flags">Flags</string>
+    <string name="search_emoji">Search emoji</string>
+    <string name="no_emoji_results">No emoji found</string>
+    <string name="clear_search">Clear search</string>
     <!-- Voice Input -->
     <string name="voice_typing_method">Voice typing method</string>
     <string name="switch_to_voice_typing">Switch to voice typing</string>
@@ -380,4 +383,26 @@
     <string name="history_section_backup_maintenance_summary">Encrypted export &amp; import, debug logs, clear data</string>
     <string name="app_vault_password_hint">Configure or update App Vault Password</string>
     <string name="section_expand_collapse_desc">Expand or collapse section</string>
+
+    <!-- Redesigned Input History UI -->
+    <string name="search_input_hint">Search input…</string>
+    <string name="filter_date_short">Date</string>
+    <string name="filter_failed_short">Failed</string>
+    <string name="history_back_desc">Back</string>
+    <string name="history_more_options_desc">More options</string>
+    <string name="history_clear_search_desc">Clear search</string>
+    <string name="history_previous_day_desc">Previous day</string>
+    <string name="history_next_day_desc">Next day</string>
+    <string name="history_delete_session">Delete</string>
+    <string name="history_delete_duplicate">Delete Duplicate</string>
+    <string name="history_suspected_duplicate">Suspected duplicate</string>
+    <string name="history_session_details">Session details</string>
+    <string name="history_all_day_sessions_format">%1$d sessions</string>
+    <string name="history_single_session">1 session</string>
+    <string name="history_all_blocks_summary">%1$s • %2$s</string>
+    <string name="history_today_timeline_desc">Show today\'s entries in chronological order by time</string>
+    <string name="no_sessions_today">No sessions recorded today yet.\nNew typed entries will appear here in time order.</string>
+    <string name="timeline_single_entry">1 entry</string>
+    <string name="timeline_entries_count">%1$d entries</string>
+    <string name="history_timeline_back_to_apps">Show by App</string>
 </resources>

@@ -1,7 +1,8 @@
 <resources>
     <!-- Gboard exact layout dimensions -->
-    <dimen name="toolbar_height">44dp</dimen>
-    <dimen name="toolbar_icon_size">24dp</dimen>
+    <dimen name="toolbar_height">45dp</dimen>
+    <dimen name="toolbar_icon_size">20dp</dimen>
+    <dimen name="toolbar_icon_padding_v">12.5dp</dimen>
     <dimen name="toolbar_touch_target_min">48dp</dimen>
     <dimen name="toolbar_icon_height">24dp</dimen>
 
@@ -28,21 +29,38 @@
     <dimen name="bottom_nav_touch_target_width">48dp</dimen>
 
     <dimen name="popup_max_move_distance">60dp</dimen>
-    <dimen name="top_small_number_margin_width">5dp</dimen>
-    <dimen name="top_small_number_margin_height">3.5dp</dimen>
+    <dimen name="top_small_number_margin_width">4dp</dimen>
+    <dimen name="top_small_number_margin_height">3dp</dimen>
     <dimen name="clip_drag_icon_height">40dp</dimen>
     <dimen name="vertical_correction">-10dp</dimen>
     <dimen name="clip_pin_size">28dp</dimen>
-    <dimen name="emoji_item_size">42dp</dimen>
-    <dimen name="emoji_category_item_size">24dp</dimen>
-    <dimen name="emoji_palette_btn_size">42dp</dimen>
+    <dimen name="emoji_item_size">48dp</dimen>
+    <dimen name="emoji_category_item_size">16dp</dimen>
+    <dimen name="emoji_palette_btn_size">40dp</dimen>
+    <dimen name="emoji_panel_total_height">404dp</dimen>
+    <dimen name="emoji_nav_bar_height">40dp</dimen>
+    <dimen name="emoji_nav_touch_size">40dp</dimen>
+    <dimen name="emoji_back_icon_size">20dp</dimen>
+    <dimen name="emoji_category_indicator_size">30dp</dimen>
+    <dimen name="emoji_bottom_abc_text_size">20sp</dimen>
+    <dimen name="emoji_bottom_delete_icon_size">22dp</dimen>
+    <dimen name="emoji_bottom_nav_padding_h">8dp</dimen>
+    <dimen name="emoji_section_padding_top">8dp</dimen>
+    <dimen name="emoji_section_padding_bottom">4dp</dimen>
+    <dimen name="key_popup_size">58dp</dimen>
+    <dimen name="key_popup_corner_radius">29dp</dimen>
+    <dimen name="key_popup_text_size">23sp</dimen>
+    <dimen name="key_popup_gap">9dp</dimen>
+    <dimen name="key_popup_elevation">3.5dp</dimen>
+    <dimen name="key_popup_edge_padding">4dp</dimen>
+    <dimen name="action_key_icon_size">22dp</dimen>
     <dimen name="suggestion_max_width">200dp</dimen>
 
-    <dimen name="keyboard_text_size">27.2sp</dimen>
+    <dimen name="keyboard_text_size">22sp</dimen>
     <dimen name="preview_text_size">30sp</dimen>
     <dimen name="label_text_size">16sp</dimen>      <!-- text size used at keys with longer labels, like "123" -->
-    <dimen name="small_text_size">11sp</dimen>
-    <dimen name="emoji_text_size">30sp</dimen>
-    <dimen name="emoji_category_text_size">13sp</dimen>
+    <dimen name="small_text_size">10sp</dimen>
+    <dimen name="emoji_text_size">33sp</dimen>
+    <dimen name="emoji_category_text_size">12sp</dimen>
     <dimen name="space_bar_text_size">13sp</dimen>
 </resources>

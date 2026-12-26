@@ -1029,7 +1029,7 @@ class FieldIdentityAndRecipientDetectionTest {
         }
 
         val migratedDb = Room.databaseBuilder(context, InputHistoryDatabase::class.java, dbName)
-            .addMigrations(InputHistoryDatabase.MIGRATION_8_9)
+            .addMigrations(InputHistoryDatabase.MIGRATION_8_9, InputHistoryDatabase.MIGRATION_9_10)
             .allowMainThreadQueries()
             .build()
         try {

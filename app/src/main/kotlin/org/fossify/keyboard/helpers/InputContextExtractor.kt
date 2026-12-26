@@ -19,6 +19,13 @@ object InputContextExtractor {
     private val USERNAME_REGEX = Regex("""^@[A-Za-z0-9._\-]{2,64}$""")
     private val TIMESTAMP_REGEX = Regex("""^(\d{1,2}:\d{2}(\s?[APap][Mm])?|\d+[smhdw]\s*(ago)?|today|yesterday)$""", RegexOption.IGNORE_CASE)
     private val SUBTITLE_COUNT_REGEX = Regex("""^\d+\s+(members?|participants?|subscribers?|people|online|unread)""", RegexOption.IGNORE_CASE)
+    private val BCC_WORD_REGEX = Regex("""\bbcc\b""")
+    private val BCC_SIBLING_REGEX = Regex("""^bcc:?$""", RegexOption.IGNORE_CASE)
+    private val CC_WORD_REGEX = Regex("""\bcc\b""")
+    private val CC_SIBLING_REGEX = Regex("""^cc:?$""", RegexOption.IGNORE_CASE)
+    private val TO_SIBLING_REGEX = Regex("""^to:?$""", RegexOption.IGNORE_CASE)
+    private val SUBJECT_WORD_REGEX = Regex("""\bsubject\b""")
+    private val SUBJECT_SIBLING_REGEX = Regex("""^subject:?$""", RegexOption.IGNORE_CASE)
 
     private val BROWSER_PACKAGES = setOf(
         "com.android.chrome",
@@ -221,29 +228,29 @@ object InputContextExtractor {
         }
 
         // 2. Email Compose Specific Fields (To / CC / BCC / Subject / Body)
-        val hasBccCue = Regex("""\bbcc\b""").containsMatchIn(labelLower) ||
-            Regex("""\bbcc\b""").containsMatchIn(hintLower) ||
+        val hasBccCue = BCC_WORD_REGEX.containsMatchIn(labelLower) ||
+            BCC_WORD_REGEX.containsMatchIn(hintLower) ||
             shortId == "bcc" || shortId.startsWith("bcc_") || shortId.endsWith("_bcc") ||
-            siblingLabels.any { Regex("""^bcc:?$""", RegexOption.IGNORE_CASE).matches(it.trim()) }
+            siblingLabels.any { BCC_SIBLING_REGEX.matches(it.trim()) }
         if (hasBccCue) return FieldClassification.EMAIL_RECIPIENT_BCC to 0.92f
 
-        val hasCcCue = Regex("""\bcc\b""").containsMatchIn(labelLower) ||
-            Regex("""\bcc\b""").containsMatchIn(hintLower) ||
+        val hasCcCue = CC_WORD_REGEX.containsMatchIn(labelLower) ||
+            CC_WORD_REGEX.containsMatchIn(hintLower) ||
             shortId == "cc" || shortId.startsWith("cc_") || shortId.endsWith("_cc") ||
-            siblingLabels.any { Regex("""^cc:?$""", RegexOption.IGNORE_CASE).matches(it.trim()) }
+            siblingLabels.any { CC_SIBLING_REGEX.matches(it.trim()) }
         if (hasCcCue) return FieldClassification.EMAIL_RECIPIENT_CC to 0.92f
 
         val hasToCue = labelLower == "to" || labelLower == "to:" ||
             hintLower == "to" || hintLower == "recipients" || hintLower.contains("add recipients") ||
             shortId == "to" || shortId == "to_content" || shortId == "recipients" ||
             shortId.contains("recipient") ||
-            siblingLabels.any { Regex("""^to:?$""", RegexOption.IGNORE_CASE).matches(it.trim()) }
+            siblingLabels.any { TO_SIBLING_REGEX.matches(it.trim()) }
         if (hasToCue) return FieldClassification.EMAIL_RECIPIENT_TO to 0.92f
 
-        val hasSubjectCue = Regex("""\bsubject\b""").containsMatchIn(labelLower) ||
-            Regex("""\bsubject\b""").containsMatchIn(hintLower) ||
+        val hasSubjectCue = SUBJECT_WORD_REGEX.containsMatchIn(labelLower) ||
+            SUBJECT_WORD_REGEX.containsMatchIn(hintLower) ||
             shortId.contains("subject") ||
-            siblingLabels.any { Regex("""^subject:?$""", RegexOption.IGNORE_CASE).matches(it.trim()) }
+            siblingLabels.any { SUBJECT_SIBLING_REGEX.matches(it.trim()) }
         if (hasSubjectCue) return FieldClassification.EMAIL_SUBJECT to 0.92f
 
         val hasEmailBodyCue = shortId == "body" || shortId.contains("compose_body") ||

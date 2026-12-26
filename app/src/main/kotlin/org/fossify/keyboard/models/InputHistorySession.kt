@@ -2,9 +2,27 @@ package org.fossify.keyboard.models
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "input_history")
+@Entity(
+    tableName = "input_history",
+    indices = [
+        Index(
+            value = ["lifecycle_id", "end_timestamp", "id"],
+            orders = [Index.Order.ASC, Index.Order.DESC, Index.Order.DESC],
+            name = "index_input_history_lifecycle_id_end_timestamp_id"
+        ),
+        Index(
+            value = ["start_timestamp"],
+            name = "index_input_history_start_timestamp"
+        ),
+        Index(
+            value = ["end_timestamp"],
+            name = "index_input_history_end_timestamp"
+        )
+    ]
+)
 data class InputHistorySession(
     @PrimaryKey(autoGenerate = true)
     @ColumnInfo(name = "id")
