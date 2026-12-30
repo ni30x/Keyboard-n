@@ -7,15 +7,21 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.PopupWindow
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -63,6 +69,7 @@ import org.fossify.keyboard.databinding.ActivityInputHistoryBinding
 import org.fossify.keyboard.databinding.DialogClearHistoryPinBinding
 import org.fossify.keyboard.databinding.DialogExportPasswordBinding
 import org.fossify.keyboard.databinding.DialogHistorySessionDetailBinding
+import org.fossify.keyboard.databinding.PopupHistorySessionPeekBinding
 import org.fossify.keyboard.databinding.DialogImportPasswordBinding
 import org.fossify.keyboard.databinding.DialogInputHistorySettingsBinding
 import org.fossify.keyboard.databinding.DialogPasswordCaptureConsentBinding
@@ -93,6 +100,24 @@ class InputHistoryActivity : SimpleActivity() {
 
     companion object {
         const val EXTRA_OPEN_HISTORY_SETTINGS = "extra_open_history_settings"
+
+        internal fun computePeekPopupY(
+            anchorTopY: Int,
+            anchorBottomY: Int,
+            popupHeight: Int,
+            screenHeight: Int,
+            marginPx: Int
+        ): Int {
+            val minTop = marginPx
+            val maxTop = (screenHeight - popupHeight - marginPx).coerceAtLeast(minTop)
+            val aboveY = anchorTopY - popupHeight - marginPx
+            return if (aboveY >= minTop) {
+                aboveY
+            } else {
+                val belowY = anchorBottomY + marginPx
+                belowY.coerceIn(minTop, maxTop)
+            }
+        }
     }
 
     private var pendingOpenSettingsAfterUnlock = false
@@ -103,6 +128,7 @@ class InputHistoryActivity : SimpleActivity() {
     private val detailTimeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val carouselDateFormat = SimpleDateFormat("EEE, MMM d, yyyy", Locale.getDefault())
     private var activeDetailRefreshCallback: (() -> Unit)? = null
+    private var activePeekPopup: PopupWindow? = null
 
     private var latestBlocksMap: Map<Int, List<SessionWithDeletions>> = emptyMap()
     private var selectedBlockIndex: Int? = null
@@ -137,6 +163,12 @@ class InputHistoryActivity : SimpleActivity() {
                     putExtra("EXTRA_CURRENT_PACKAGE", currentPkg)
                 }
                 startActivity(intent)
+            },
+            onSessionLongPressed = { sessionWithDeletions, anchorView ->
+                showSessionPeekPopup(sessionWithDeletions, anchorView)
+            },
+            onSessionPreviewDismissed = {
+                dismissSessionPeekPopup()
             }
         )
     }
@@ -145,6 +177,12 @@ class InputHistoryActivity : SimpleActivity() {
         HistoryTodayTimelineAdapter(
             onSessionClicked = { sessionWithDeletions ->
                 showSessionDetailBottomSheet(sessionWithDeletions)
+            },
+            onSessionLongPressed = { sessionWithDeletions, anchorView ->
+                showSessionPeekPopup(sessionWithDeletions, anchorView)
+            },
+            onSessionPreviewDismissed = {
+                dismissSessionPeekPopup()
             }
         )
     }
@@ -254,7 +292,22 @@ class InputHistoryActivity : SimpleActivity() {
         updateAccessibilityStatusBanner()
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (activePeekPopup?.isShowing == true &&
+            (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL)
+        ) {
+            dismissSessionPeekPopup()
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onPause() {
+        dismissSessionPeekPopup()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        dismissSessionPeekPopup()
         searchDebounceJob?.cancel()
         pendingExportPassword = ""
         activeDetailRefreshCallback = null
@@ -1388,18 +1441,7 @@ class InputHistoryActivity : SimpleActivity() {
         }
 
         // Status badge styled for obsidian dark surface
-        val (statusText, statusColorHex, statusBgHex) = when (session.status) {
-            InputHistoryRecordingEngine.STATUS_SENT, "0", "COMPLETED" -> Triple("SENT", "#4ADE80", "#1F4ADE80")
-            InputHistoryRecordingEngine.STATUS_LEFT_FIELD -> Triple("LEFT FIELD", "#6FA3FF", "#1F6FA3FF")
-            InputHistoryRecordingEngine.STATUS_DISCARDED, "1" -> Triple("DISCARDED", "#FB923C", "#22FB923C")
-            InputHistoryRecordingEngine.STATUS_CLEARED_UNKNOWN -> Triple("UNCLEAR", "#969CA8", "#20969CA8")
-            InputHistoryRecordingEngine.STATUS_RECOVERED -> Triple("RECOVERED", "#C084FC", "#22C084FC")
-            InputHistoryRecordingEngine.STATUS_DRAFT -> Triple("DRAFT", "#FACC15", "#22FACC15")
-            InputHistoryRecordingEngine.STATUS_SEND_FAILED_SUSPECTED -> Triple("FAILED", "#F87171", "#22F87171")
-            InputHistoryRecordingEngine.STATUS_SUBMITTED_QUERY -> Triple("QUERY", "#2DD4BF", "#202DD4BF")
-            InputHistoryRecordingEngine.STATUS_RETRY_SUSPECTED -> Triple("RETRY", "#FACC15", "#22FACC15")
-            else -> Triple(session.status, "#969CA8", "#20969CA8")
-        }
+        val (statusText, statusColorHex, statusBgHex) = resolveSessionStatusStyle(session.status)
         sheetBinding.detailStatusBadge.text = statusText
         sheetBinding.detailStatusBadge.setTextColor(Color.parseColor(statusColorHex))
         sheetBinding.detailStatusBadge.background = GradientDrawable().apply {
@@ -1547,6 +1589,217 @@ class InputHistoryActivity : SimpleActivity() {
             activeDetailRefreshCallback = null
         }
         sheetDialog.show()
+    }
+
+    private fun resolveSessionStatusStyle(status: String): Triple<String, String, String> = when (status) {
+        InputHistoryRecordingEngine.STATUS_SENT, "0", "COMPLETED" -> Triple("SENT", "#4ADE80", "#1F4ADE80")
+        InputHistoryRecordingEngine.STATUS_LEFT_FIELD -> Triple("LEFT FIELD", "#6FA3FF", "#1F6FA3FF")
+        InputHistoryRecordingEngine.STATUS_DISCARDED, "1" -> Triple("DISCARDED", "#FB923C", "#22FB923C")
+        InputHistoryRecordingEngine.STATUS_CLEARED_UNKNOWN -> Triple("UNCLEAR", "#969CA8", "#20969CA8")
+        InputHistoryRecordingEngine.STATUS_RECOVERED -> Triple("RECOVERED", "#C084FC", "#22C084FC")
+        InputHistoryRecordingEngine.STATUS_DRAFT -> Triple("DRAFT", "#FACC15", "#22FACC15")
+        InputHistoryRecordingEngine.STATUS_SEND_FAILED_SUSPECTED -> Triple("FAILED", "#F87171", "#22F87171")
+        InputHistoryRecordingEngine.STATUS_SUBMITTED_QUERY -> Triple("QUERY", "#2DD4BF", "#202DD4BF")
+        InputHistoryRecordingEngine.STATUS_RETRY_SUSPECTED -> Triple("RETRY", "#FACC15", "#22FACC15")
+        else -> Triple(status, "#969CA8", "#20969CA8")
+    }
+
+    private fun bindSessionPeekCard(
+        peekBinding: PopupHistorySessionPeekBinding,
+        sessionWithDeletions: SessionWithDeletions
+    ) {
+        val session = sessionWithDeletions.session
+        val deletions = sessionWithDeletions.deletions
+        val effectivePkg = session.effective_package_name ?: session.app_package
+        val resolvedLabel = appGroupAdapter.resolvePackageLabel(this, effectivePkg, session.app_label)
+        val icon = appGroupAdapter.resolvePackageIcon(this, effectivePkg)
+        if (icon != null) {
+            peekBinding.peekAppIcon.imageTintList = null
+            peekBinding.peekAppIcon.setImageDrawable(icon)
+        } else {
+            peekBinding.peekAppIcon.setImageResource(R.drawable.ic_apps_vector)
+            peekBinding.peekAppIcon.setColorFilter(ContextCompat.getColor(this, R.color.history_text_primary))
+        }
+        peekBinding.peekAppName.text = resolvedLabel
+        peekBinding.peekAppPackage.text = effectivePkg
+
+        val activityTs = HistoryGroupingHelper.activityTime(sessionWithDeletions)
+        val timeText = detailTimeFormat.format(Date(activityTs))
+        peekBinding.peekSessionTime.text = if (session.end_timestamp - session.start_timestamp >= 60_000L) {
+            "$timeText (edited)"
+        } else {
+            timeText
+        }
+
+        val (statusText, statusColorHex, statusBgHex) = resolveSessionStatusStyle(session.status)
+        peekBinding.peekStatusBadge.text = statusText
+        peekBinding.peekStatusBadge.setTextColor(Color.parseColor(statusColorHex))
+        peekBinding.peekStatusBadge.background = GradientDrawable().apply {
+            cornerRadius = 18f
+            setColor(Color.parseColor(statusBgHex))
+            setStroke(1, Color.parseColor(statusColorHex))
+        }
+
+        when (session.record_kind) {
+            InputHistoryRecordingEngine.RECORD_KIND_SNAPSHOT -> {
+                peekBinding.peekSnapshotBadge.visibility = View.VISIBLE
+                peekBinding.peekSnapshotBadge.text = "SNAPSHOT"
+                peekBinding.peekSnapshotBadge.setTextColor(ContextCompat.getColor(this, R.color.history_text_secondary))
+                peekBinding.peekSnapshotBadge.background = GradientDrawable().apply {
+                    cornerRadius = 16f
+                    setColor(Color.parseColor("#1F969CA8"))
+                    setStroke(1, Color.parseColor("#737985"))
+                }
+            }
+            InputHistoryRecordingEngine.RECORD_KIND_CHECKPOINT -> {
+                peekBinding.peekSnapshotBadge.visibility = View.VISIBLE
+                peekBinding.peekSnapshotBadge.text = "CHECKPOINT"
+                peekBinding.peekSnapshotBadge.setTextColor(ContextCompat.getColor(this, R.color.history_accent_purple))
+                peekBinding.peekSnapshotBadge.background = GradientDrawable().apply {
+                    cornerRadius = 16f
+                    setColor(Color.parseColor("#22C084FC"))
+                    setStroke(1, Color.parseColor("#C084FC"))
+                }
+            }
+            else -> peekBinding.peekSnapshotBadge.visibility = View.GONE
+        }
+
+        val lid = session.lifecycle_id
+        if (!lid.isNullOrEmpty() && lid != "legacy") {
+            val shortId = if (lid.length > 8) lid.take(8) else lid
+            peekBinding.peekLifecycleText.visibility = View.VISIBLE
+            peekBinding.peekLifecycleText.text = if (session.retry_of != null) {
+                "↳ Lifecycle #$shortId (retry of #${session.retry_of})"
+            } else {
+                "↳ Lifecycle #$shortId"
+            }
+        } else {
+            peekBinding.peekLifecycleText.visibility = View.GONE
+        }
+
+        val ctxSummary = InputContextDisplayHelper.formatSessionContext(this, session)
+        if (ctxSummary != null) {
+            peekBinding.peekContextSummary.visibility = View.VISIBLE
+            peekBinding.peekContextSummary.text = ctxSummary
+        } else {
+            peekBinding.peekContextSummary.visibility = View.GONE
+        }
+
+        if (!session.duplicate_group_id.isNullOrEmpty()) {
+            peekBinding.peekDuplicateBadge.visibility = View.VISIBLE
+            peekBinding.peekDuplicateBadge.setTextColor(ContextCompat.getColor(this, R.color.history_accent_purple))
+            peekBinding.peekDuplicateBadge.background = GradientDrawable().apply {
+                cornerRadius = 16f
+                setColor(Color.parseColor("#22C084FC"))
+                setStroke(1, Color.parseColor("#C084FC"))
+            }
+        } else {
+            peekBinding.peekDuplicateBadge.visibility = View.GONE
+        }
+
+        if (session.is_password_entry) {
+            peekBinding.peekDeletionsBadge.text = getString(R.string.history_no_edits)
+            peekBinding.peekPasswordBadge.visibility = View.VISIBLE
+            peekBinding.peekPasswordBadge.setTextColor(ContextCompat.getColor(this, R.color.history_accent_pink))
+            peekBinding.peekPasswordBadge.background = GradientDrawable().apply {
+                cornerRadius = 16f
+                setColor(Color.parseColor("#22F472B6"))
+                setStroke(1, Color.parseColor("#F472B6"))
+            }
+            val revealed = appGroupAdapter.getRevealedSecret(session.vault_entry_id)
+            peekBinding.peekContentText.text = revealed ?: HistorySecurityManager.MASKED_PASSWORD_PLACEHOLDER
+            peekBinding.peekContentText.setTextColor(ContextCompat.getColor(this, R.color.history_text_primary))
+        } else {
+            peekBinding.peekPasswordBadge.visibility = View.GONE
+            val formatted = org.fossify.keyboard.helpers.DeletionDisplayFormatter.format(session.final_text, deletions)
+            val deletionCount = formatted.totalVerifiedSpans
+            peekBinding.peekDeletionsBadge.text = when {
+                formatted.clusters.isEmpty() -> getString(R.string.history_no_edits)
+                deletionCount == 1 -> "1 deletion"
+                else -> "$deletionCount deletions"
+            }
+            val previewText = when {
+                formatted.cleanText.isNotEmpty() -> formatted.cleanText
+                deletions.isNotEmpty() -> getString(R.string.history_all_text_cleared)
+                else -> getString(R.string.history_empty_session)
+            }
+            peekBinding.peekContentText.text = previewText
+            peekBinding.peekContentText.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (formatted.cleanText.isNotEmpty()) R.color.history_text_primary else R.color.history_text_muted
+                )
+            )
+        }
+    }
+
+    private fun showSessionPeekPopup(sessionWithDeletions: SessionWithDeletions, anchorView: View) {
+        if (isFinishing || isDestroyed || !anchorView.isAttachedToWindow) return
+        dismissSessionPeekPopup()
+
+        val peekBinding = PopupHistorySessionPeekBinding.inflate(layoutInflater)
+        bindSessionPeekCard(peekBinding, sessionWithDeletions)
+
+        val density = resources.displayMetrics.density
+        val sideMarginPx = (16f * density).toInt()
+        val popupWidth = (resources.displayMetrics.widthPixels - sideMarginPx * 2).coerceAtLeast(1)
+
+        // Keep popup non-focusable and non-touchable so the originating view & activity keep receiving ACTION_UP/CANCEL
+        val popup = PopupWindow(
+            peekBinding.root,
+            popupWidth,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            false
+        ).apply {
+            isTouchable = false
+            isOutsideTouchable = false
+            isClippingEnabled = true
+            elevation = 16f * density
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        }
+
+        peekBinding.root.measure(
+            View.MeasureSpec.makeMeasureSpec(popupWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.heightPixels, View.MeasureSpec.AT_MOST)
+        )
+        val popupHeight = peekBinding.root.measuredHeight
+
+        val anchorLocation = IntArray(2)
+        anchorView.getLocationInWindow(anchorLocation)
+        val anchorTop = anchorLocation[1]
+        val anchorBottom = anchorTop + anchorView.height
+        val targetY = computePeekPopupY(
+            anchorTopY = anchorTop,
+            anchorBottomY = anchorBottom,
+            popupHeight = popupHeight,
+            screenHeight = resources.displayMetrics.heightPixels,
+            marginPx = (12f * density).toInt()
+        )
+
+        peekBinding.root.alpha = 0f
+        peekBinding.root.scaleX = 0.94f
+        peekBinding.root.scaleY = 0.94f
+        activePeekPopup = popup
+        popup.showAtLocation(window.decorView, Gravity.TOP or Gravity.CENTER_HORIZONTAL, 0, targetY)
+        peekBinding.root.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(130L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun dismissSessionPeekPopup() {
+        val popup = activePeekPopup ?: return
+        activePeekPopup = null
+        try {
+            if (popup.isShowing) {
+                popup.dismiss()
+            }
+        } catch (_: IllegalArgumentException) {
+            // Window already detached
+        }
     }
 
     private fun handleCopyPasswordClick(session: InputHistorySession) {

@@ -6,7 +6,9 @@ import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.core.content.ContextCompat
@@ -93,7 +95,9 @@ object HistoryTimelineBuilder {
 }
 
 class HistoryTodayTimelineAdapter(
-    private val onSessionClicked: (sessionWithDeletions: SessionWithDeletions) -> Unit
+    private val onSessionClicked: (sessionWithDeletions: SessionWithDeletions) -> Unit,
+    private val onSessionLongPressed: ((sessionWithDeletions: SessionWithDeletions, anchorView: View) -> Unit)? = null,
+    private val onSessionPreviewDismissed: (() -> Unit)? = null
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     companion object {
@@ -290,6 +294,28 @@ class HistoryTodayTimelineAdapter(
 
             binding.timelineEntryCard.setOnClickListener {
                 onSessionClicked(swd)
+            }
+
+            if (onSessionLongPressed != null) {
+                var isPeekActive = false
+                binding.timelineEntryCard.setOnLongClickListener { view ->
+                    isPeekActive = true
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    onSessionLongPressed.invoke(swd, view)
+                    true
+                }
+                binding.timelineEntryCard.setOnTouchListener { view, event ->
+                    if (isPeekActive && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)) {
+                        isPeekActive = false
+                        view.parent?.requestDisallowInterceptTouchEvent(false)
+                        onSessionPreviewDismissed?.invoke()
+                    }
+                    false
+                }
+            } else {
+                binding.timelineEntryCard.setOnLongClickListener(null)
+                binding.timelineEntryCard.setOnTouchListener(null)
             }
         }
     }

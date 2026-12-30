@@ -51,6 +51,7 @@ import androidx.autofill.inline.common.ImageViewStyle
 import androidx.autofill.inline.common.TextViewStyle
 import androidx.autofill.inline.common.ViewStyle
 import androidx.autofill.inline.v1.InlineSuggestionUi
+import androidx.core.content.ContextCompat
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.graphics.drawable.toBitmap
 import androidx.core.view.ViewCompat
@@ -72,6 +73,7 @@ import org.fossify.keyboard.helpers.InputHistoryRecordingEngine
 import org.fossify.keyboard.helpers.PasswordCaptureService
 import org.fossify.keyboard.helpers.PredictiveTouchTargetEngine
 import org.fossify.keyboard.helpers.SuggestionEngine
+import org.fossify.keyboard.helpers.WordTokenizer
 import org.fossify.commons.helpers.ACCENT_COLOR
 import org.fossify.commons.helpers.BACKGROUND_COLOR
 import org.fossify.commons.helpers.CUSTOM_ACCENT_COLOR
@@ -180,11 +182,19 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     private var breakIterator: BreakIterator? = null
     private val composingWord = StringBuilder()
     private var lastCommittedWord = ""
+    private var prevLastCommittedWord = ""
     private var currentSuggestions = listOf<String>()
     private var isQuickActionsExpanded = false
 
-    data class AutocorrectRecord(val typedWord: String, val correctedWord: String, val timestamp: Long)
+    data class AutocorrectRecord(
+        val typedWord: String,
+        val correctedWord: String,
+        val prevWord: String,
+        val prevPrevWord: String,
+        val timestamp: Long
+    )
     private var lastAutocorrect: AutocorrectRecord? = null
+    private var pendingConfirmedAutocorrect: AutocorrectRecord? = null
 
     private var selectionStart = 0
     private var selectionEnd = 0
@@ -210,6 +220,16 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
     override fun onInitializeInterface() {
         super.onInitializeInterface()
         safeStorageContext.getSharedPrefs().registerOnSharedPreferenceChangeListener(this)
+        SuggestionEngine.setOnInitializedListener {
+            if (!::binding.isInitialized) return@setOnInitializedListener
+            binding.root.post {
+                if (composingWord.isNotEmpty()) {
+                    requestSuggestionsForComposing(composingWord.toString())
+                } else if (lastCommittedWord.isNotEmpty()) {
+                    requestNextWordPredictionsForContext(lastCommittedWord, prevLastCommittedWord.ifEmpty { null })
+                }
+            }
+        }
         SuggestionEngine.init(this)
     }
 
@@ -397,7 +417,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         if (BuildConfig.DEBUG) {
             Log.d("IME_DEBUG", "onStartInput pkg=$pkg inputType=$inputType restarting=$restarting")
         }
-        SuggestionEngine.onStartSession(pkg, inputType)
+        val rawImeOptions = attribute?.imeOptions ?: 0
+        val activeLang = WordTokenizer.normalizeLanguageCode(baseContext.config.keyboardLanguage)
+        SuggestionEngine.onStartSession(pkg, inputType, rawImeOptions, activeLang)
         val ic = currentInputConnection
         var initialCursorPos: Int? = null
         var windowOffset = 0
@@ -456,15 +478,15 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             windowStartOffset = windowOffset,
             isTruncatedWindow = isTruncatedWindow
         )
+        flushPendingAutocorrectLearning()
         composingWord.clear()
-        lastCommittedWord = ""
+        resetWordContext()
         lastAutocorrect = null
         isQuickActionsExpanded = false
         hideSuggestions()
         updateToolbarState()
         inputTypeClass = inputType and TYPE_MASK_CLASS
         inputTypeClassVariation = inputType and TYPE_MASK_VARIATION
-        val rawImeOptions = attribute?.imeOptions ?: 0
         val actionId = rawImeOptions and IME_MASK_ACTION
         enterKeyType = if (actionId == EditorInfo.IME_ACTION_SEARCH || (rawImeOptions and IME_FLAG_NO_ENTER_ACTION) == 0) {
             actionId
@@ -722,12 +744,21 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                             InputHistoryRecordingEngine.onReplaceBeforeCursor(this, toDelete, autocorrect.typedWord)
                         }
                     }
-                    SuggestionEngine.recordRejection(autocorrect.typedWord, autocorrect.correctedWord)
+                    SuggestionEngine.revertAutocorrectLearning(
+                        context = this,
+                        typed = autocorrect.typedWord,
+                        corrected = autocorrect.correctedWord,
+                        prevWord = autocorrect.prevWord.ifEmpty { null },
+                        prevPrevWord = autocorrect.prevPrevWord.ifEmpty { null }
+                    )
+                    if (pendingConfirmedAutocorrect?.timestamp == autocorrect.timestamp) {
+                        pendingConfirmedAutocorrect = null
+                    }
+                    lastCommittedWord = autocorrect.prevWord
+                    prevLastCommittedWord = autocorrect.prevPrevWord
                     composingWord.clear()
                     composingWord.append(autocorrect.typedWord)
-                    SuggestionEngine.getSuggestionsAsync(autocorrect.typedWord, lastCommittedWord.ifEmpty { null }) { suggestions ->
-                        binding.root.post { showSuggestions(suggestions) }
-                    }
+                    requestSuggestionsForComposing(autocorrect.typedWord)
                     lastLocalCommitCode = MyKeyboard.KEYCODE_DELETE
                     lastLocalCommitTimeMs = SystemClock.uptimeMillis()
                     scheduleShadowDriftCheck()
@@ -779,29 +810,12 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 if (composingWord.isNotEmpty()) {
                     composingWord.deleteCharAt(composingWord.length - 1)
                     if (composingWord.isNotEmpty()) {
-                        val query = composingWord.toString()
-                        SuggestionEngine.getSuggestionsAsync(query, lastCommittedWord.ifEmpty { null }) { suggestions ->
-                            binding.root.post { showSuggestions(suggestions) }
-                        }
+                        requestSuggestionsForComposing(composingWord.toString())
                     } else {
                         hideSuggestions()
                     }
                 } else {
-                    val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
-                    val lastWord = textBefore?.split(WHITESPACE_REGEX)?.lastOrNull() ?: ""
-                    if (lastWord.isNotEmpty()) {
-                        SuggestionEngine.getNextWordPredictionsAsync(lastWord, null) { nextWords ->
-                            binding.root.post {
-                                if (nextWords.isNotEmpty()) {
-                                    showSuggestions(nextWords)
-                                } else {
-                                    hideSuggestions()
-                                }
-                            }
-                        }
-                    } else {
-                        hideSuggestions()
-                    }
+                    requestNextWordPredictionsFromCursor(inputConnection)
                 }
                 lastLocalCommitCode = MyKeyboard.KEYCODE_DELETE
                 lastLocalCommitTimeMs = SystemClock.uptimeMillis()
@@ -836,15 +850,20 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                 keyboardView?.hideClipboardPasteChip()
                 ensureHistoryRecordingArmed(inputConnection)
                 InputHistoryRecordingEngine.onActionOrEnter(this, inputConnection, currentInputEditorInfo)
+                flushPendingAutocorrectLearning()
                 if (composingWord.isNotEmpty()) {
-                    SuggestionEngine.learnWord(this, composingWord.toString())
-                    SuggestionEngine.recordWordTransition(lastCommittedWord, composingWord.toString())
-                    lastCommittedWord = composingWord.toString()
+                    val wordToLearn = composingWord.toString()
+                    SuggestionEngine.learnWord(this, wordToLearn)
+                    SuggestionEngine.recordWordTransition(
+                        w1 = lastCommittedWord,
+                        w2 = wordToLearn,
+                        prevPrevWord = prevLastCommittedWord.ifEmpty { null },
+                        context = this
+                    )
                     composingWord.clear()
                     hideSuggestions()
-                } else {
-                    lastCommittedWord = ""
                 }
+                resetWordContext()
 
                 val imeOptionsActionId = getImeOptionsActionId()
                 if (imeOptionsActionId != IME_ACTION_NONE) {
@@ -860,7 +879,6 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
             MyKeyboard.KEYCODE_SYMBOLS_MODE_CHANGE -> {
                 if (composingWord.isNotEmpty()) {
-                    SuggestionEngine.learnWord(this, composingWord.toString())
                     composingWord.clear()
                     hideSuggestions()
                 }
@@ -880,7 +898,6 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
             MyKeyboard.KEYCODE_MODE_CHANGE -> {
                 if (composingWord.isNotEmpty()) {
-                    SuggestionEngine.learnWord(this, composingWord.toString())
                     composingWord.clear()
                     hideSuggestions()
                 }
@@ -900,7 +917,6 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
             MyKeyboard.KEYCODE_EMOJI_OR_LANGUAGE -> {
                 if (composingWord.isNotEmpty()) {
-                    SuggestionEngine.learnWord(this, composingWord.toString())
                     composingWord.clear()
                     hideSuggestions()
                 }
@@ -920,7 +936,6 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
             MyKeyboard.KEYCODE_POPUP_EMOJI -> {
                 if (composingWord.isNotEmpty()) {
-                    SuggestionEngine.learnWord(this, composingWord.toString())
                     composingWord.clear()
                     hideSuggestions()
                 }
@@ -929,7 +944,6 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
             MyKeyboard.KEYCODE_POPUP_SETTINGS -> {
                 if (composingWord.isNotEmpty()) {
-                    SuggestionEngine.learnWord(this, composingWord.toString())
                     composingWord.clear()
                     hideSuggestions()
                 }
@@ -969,19 +983,8 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                             }
                         }
                         lastAutocorrect = null
-                        val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
-                        val lastWord = textBefore?.split(WHITESPACE_REGEX)?.lastOrNull() ?: ""
-                        if (lastWord.isNotEmpty()) {
-                            SuggestionEngine.getNextWordPredictionsAsync(lastWord, null) { nextWords ->
-                                binding.root.post {
-                                    if (nextWords.isNotEmpty()) {
-                                        showSuggestions(nextWords)
-                                    } else {
-                                        hideSuggestions()
-                                    }
-                                }
-                            }
-                        }
+                        flushPendingAutocorrectLearning()
+                        requestNextWordPredictionsFromCursor(inputConnection)
                     }
                     switchToLetters = keyboardMode != KEYBOARD_SYMBOLS_ALT
                     lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
@@ -1019,7 +1022,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                                             InputHistoryRecordingEngine.onReplaceBeforeCursor(this, 1, ". ")
                                         }
                                     }
-                                    lastCommittedWord = ""
+                                    resetWordContext()
                                     hideSuggestions()
                                     lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
                                     lastLocalCommitTimeMs = SystemClock.uptimeMillis()
@@ -1038,19 +1041,8 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                                     InputHistoryRecordingEngine.onKeystroke(' ')
                                 }
                             }
-                            val textBefore = inputConnection.getTextBeforeCursor(30, 0)?.toString()?.trim()
-                            val lastWord = textBefore?.split(WHITESPACE_REGEX)?.lastOrNull() ?: ""
-                            if (lastWord.isNotEmpty()) {
-                                SuggestionEngine.getNextWordPredictionsAsync(lastWord, null) { nextWords ->
-                                    binding.root.post {
-                                        if (nextWords.isNotEmpty()) {
-                                            showSuggestions(nextWords)
-                                        } else {
-                                            hideSuggestions()
-                                        }
-                                    }
-                                }
-                            }
+                            flushPendingAutocorrectLearning()
+                            requestNextWordPredictionsFromCursor(inputConnection)
                         }
                         lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
                         lastLocalCommitTimeMs = SystemClock.uptimeMillis()
@@ -1066,20 +1058,30 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                         if (BuildConfig.DEBUG) {
                             Log.d("IME_DEBUG", "Letter typed, composingLen=${query.length}")
                         }
-                        SuggestionEngine.getSuggestionsAsync(query, lastCommittedWord.ifEmpty { null }) { suggestions ->
-                            if (BuildConfig.DEBUG) {
-                                Log.d("IME_DEBUG", "Suggestions received: queryLen=${query.length} count=${suggestions.size}")
-                            }
-                            binding.root.post { showSuggestions(suggestions) }
-                        }
+                        requestSuggestionsForComposing(query)
                     } else {
                         lastAutocorrect = null
+                        flushPendingAutocorrectLearning()
                         keyboardView?.hideClipboardPasteChip()
+                        val isSentenceBoundary = codeChar == '.' || codeChar == '!' || codeChar == '?' || codeChar == '\n'
                         if (composingWord.isNotEmpty()) {
-                            SuggestionEngine.learnWord(this, composingWord.toString())
-                            SuggestionEngine.recordWordTransition(lastCommittedWord, composingWord.toString())
-                            lastCommittedWord = composingWord.toString()
+                            val finishedWord = composingWord.toString()
+                            SuggestionEngine.learnWord(this, finishedWord)
+                            SuggestionEngine.recordWordTransition(
+                                w1 = lastCommittedWord,
+                                w2 = finishedWord,
+                                prevPrevWord = prevLastCommittedWord.ifEmpty { null },
+                                context = this
+                            )
+                            if (isSentenceBoundary) {
+                                resetWordContext()
+                            } else {
+                                advanceWordContext(finishedWord)
+                            }
                             composingWord.clear()
+                            hideSuggestions()
+                        } else if (isSentenceBoundary) {
+                            resetWordContext()
                             hideSuggestions()
                         }
                     }
@@ -1124,6 +1126,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
 
                     val hasSelection = selectionStart != selectionEnd
                     val selected = if (hasSelection) inputConnection.getSelectedText(0) else null
+                    // Stamp commit metadata BEFORE commitText so synchronous onUpdateSelection sees it
+                    lastLocalCommitCode = codeChar.code
+                    lastLocalCommitTimeMs = SystemClock.uptimeMillis()
                     if (!TextUtils.isEmpty(selected)) {
                         val committed = inputConnection.commitText(codeChar.toString(), 1)
                         if (committed) {
@@ -1360,6 +1365,8 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         val keyboard = createNewKeyboard()
         this.keyboard = keyboard
         keyboardView?.setKeyboard(keyboard)
+        SuggestionEngine.setCurrentLanguage(WordTokenizer.normalizeLanguageCode(baseContext.config.keyboardLanguage))
+        resetWordContext()
         updateToolbarVisibility()
     }
 
@@ -1427,8 +1434,32 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         }
 
         if (composingWord.isNotEmpty() && (newSelStart != newSelEnd || oldSelStart != newSelStart)) {
-            val textBefore = currentInputConnection?.getTextBeforeCursor(composingWord.length, 0)?.toString()
-            if (textBefore != composingWord.toString()) {
+            val currentComposing = composingWord.toString()
+            val timeSinceLocalCommit = SystemClock.uptimeMillis() - lastLocalCommitTimeMs
+            val isFastLocalTyping = timeSinceLocalCommit in 0L..400L && lastLocalCommitCode > 0 &&
+                (Character.isLetter(lastLocalCommitCode) || lastLocalCommitCode == '\''.code || lastLocalCommitCode == '-'.code)
+            val textBefore = currentInputConnection?.getTextBeforeCursor(currentComposing.length + 1, 0)?.toString()
+
+            if (textBefore != null) {
+                val tailToken = textBefore.takeLastWhile { it.isLetter() || it == '\'' || it == '-' }
+                val matchesExact = textBefore.endsWith(currentComposing)
+                val isLaggedPrefix = isFastLocalTyping && newSelStart == newSelEnd &&
+                    tailToken.isNotEmpty() && currentComposing.startsWith(tailToken)
+                if (!matchesExact && !isLaggedPrefix) {
+                    // Resync cleanly instead of leaving suggestions dead after a genuine cursor jump
+                    if (newSelStart == newSelEnd && tailToken.isNotEmpty()) {
+                        composingWord.clear()
+                        composingWord.append(tailToken)
+                        requestSuggestionsForComposing(tailToken)
+                    } else if (newSelStart == newSelEnd && textBefore.isNotEmpty() && textBefore.last().isWhitespace()) {
+                        composingWord.clear()
+                        currentInputConnection?.let { requestNextWordPredictionsFromCursor(it) }
+                    } else {
+                        composingWord.clear()
+                        hideSuggestions()
+                    }
+                }
+            } else if (!isFastLocalTyping) {
                 composingWord.clear()
                 hideSuggestions()
             }
@@ -1609,8 +1640,9 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         binding.suggestionLeft.setTextColor(palette.secondaryTextColor)
         binding.suggestionCenter.setTextColor(palette.accentColor)
         binding.suggestionRight.setTextColor(palette.secondaryTextColor)
-        binding.suggestionDivider1.setBackgroundColor(palette.strokeColor)
-        binding.suggestionDivider2.setBackgroundColor(palette.strokeColor)
+        val dividerColor = ContextCompat.getColor(this, R.color.suggestion_divider_color)
+        binding.suggestionDivider1.setBackgroundColor(dividerColor)
+        binding.suggestionDivider2.setBackgroundColor(dividerColor)
         binding.voiceInputButton.setColorFilter(palette.textColor)
         binding.toolbarEmojiButton.setColorFilter(palette.textColor)
         binding.pinnedClipboardItems.setColorFilter(palette.textColor)
@@ -1652,7 +1684,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             binding.wordSuggestionsHolder.beGone()
             binding.toolbarQuickActionsHolder.beVisible()
         } else {
-            binding.toolbarExpandButton.setImageResource(R.drawable.ic_chevron_right_vector)
+            binding.toolbarExpandButton.setImageResource(R.drawable.ic_gboard_grid_vector)
             binding.toolbarExpandButton.contentDescription = getString(R.string.expand_actions)
             binding.toolbarQuickActionsHolder.beGone()
             binding.wordSuggestionsHolder.beVisible()
@@ -1684,27 +1716,24 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             ) {
                 InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$word ")
             }
-        }
-        SuggestionEngine.learnWord(this, word)
-        SuggestionEngine.recordWordTransition(lastCommittedWord, word)
-        lastCommittedWord = word
-        composingWord.clear()
-        lastAutocorrect = null
-        keyboardView?.hideClipboardPasteChip()
-        lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
-        lastLocalCommitTimeMs = SystemClock.uptimeMillis()
-        updateShiftKeyState()
-        keyboardView?.performKeypressFeedback(MyKeyboard.KEYCODE_SPACE)
-        flushShadowDriftCheck()
-
-        SuggestionEngine.getNextWordPredictionsAsync(word, null) { nextWords ->
-            binding.root.post {
-                if (nextWords.isNotEmpty()) {
-                    showSuggestions(nextWords)
-                } else {
-                    hideSuggestions()
-                }
-            }
+            flushPendingAutocorrectLearning()
+            SuggestionEngine.learnWord(this, word)
+            SuggestionEngine.recordWordTransition(
+                w1 = lastCommittedWord,
+                w2 = word,
+                prevPrevWord = prevLastCommittedWord.ifEmpty { null },
+                context = this
+            )
+            advanceWordContext(word)
+            composingWord.clear()
+            lastAutocorrect = null
+            keyboardView?.hideClipboardPasteChip()
+            lastLocalCommitCode = MyKeyboard.KEYCODE_SPACE
+            lastLocalCommitTimeMs = SystemClock.uptimeMillis()
+            updateShiftKeyState()
+            keyboardView?.performKeypressFeedback(MyKeyboard.KEYCODE_SPACE)
+            flushShadowDriftCheck()
+            requestNextWordPredictionsForContext(lastCommittedWord, prevLastCommittedWord.ifEmpty { null })
         }
     }
 
@@ -1715,19 +1744,26 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         }
         if (word.isEmpty()) return
 
+        flushPendingAutocorrectLearning()
+        val prevWordSnapshot = lastCommittedWord
+        val prevPrevSnapshot = prevLastCommittedWord
+
         val correction = try {
-            SuggestionEngine.getAutoCorrection(word, lastCommittedWord.ifEmpty { null })
+            SuggestionEngine.getAutoCorrection(
+                word = word,
+                prevWord = prevWordSnapshot.ifEmpty { null },
+                prevPrevWord = prevPrevSnapshot.ifEmpty { null }
+            )
         } catch (e: Exception) {
             Log.e("IME_DEBUG", "Error during getAutoCorrection: ${e.message}", e)
             null
         }
 
-        val committed = try {
+        val committedResult: Pair<String, Boolean> = try {
             if (correction != null && correction != word) {
                 if (BuildConfig.DEBUG) {
                     Log.d("IME_DEBUG", "Applying autocorrect: wordLen=${word.length} correctionLen=${correction.length}")
                 }
-                lastAutocorrect = AutocorrectRecord(word, correction, System.currentTimeMillis())
                 val lengthToDelete = word.length
                 var deletedOk = false
                 var committedOk = false
@@ -1739,15 +1775,27 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     inputConnection.endBatchEdit()
                 }
                 if (deletedOk && committedOk) {
+                    val record = AutocorrectRecord(
+                        typedWord = word,
+                        correctedWord = correction,
+                        prevWord = prevWordSnapshot,
+                        prevPrevWord = prevPrevSnapshot,
+                        timestamp = System.currentTimeMillis()
+                    )
+                    lastAutocorrect = record
+                    // Delay learning until next commit confirms the user did not immediately undo it
+                    pendingConfirmedAutocorrect = record
                     recordImeEditOrSuppressed(
                         ic = inputConnection,
                         edit = InputHistoryRecordingEngine.PendingImeEdit.ReplaceBefore(lengthToDelete, "$correction ", System.currentTimeMillis())
                     ) {
                         InputHistoryRecordingEngine.onReplaceBeforeCursor(this, lengthToDelete, "$correction ")
                     }
+                    Pair(correction, true)
+                } else {
+                    lastAutocorrect = null
+                    Pair(word, false)
                 }
-                SuggestionEngine.learnWord(this, correction)
-                correction
             } else {
                 if (BuildConfig.DEBUG) {
                     Log.d("IME_DEBUG", "No autocorrect applied: wordLen=${word.length}")
@@ -1761,31 +1809,121 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
                     ) {
                         InputHistoryRecordingEngine.onKeystroke(' ')
                     }
+                    SuggestionEngine.learnWord(this, word)
+                    SuggestionEngine.recordWordTransition(
+                        w1 = prevWordSnapshot,
+                        w2 = word,
+                        prevPrevWord = prevPrevSnapshot.ifEmpty { null },
+                        context = this
+                    )
                 }
-                SuggestionEngine.learnWord(this, word)
-                word
+                Pair(word, committed)
             }
         } catch (e: Exception) {
             Log.e("IME_DEBUG", "Error committing word: ${e.message}", e)
-            word
+            Pair(word, false)
         }
 
-        try {
-            SuggestionEngine.recordWordTransition(lastCommittedWord, committed)
-        } catch (e: Exception) {
-            Log.e("IME_DEBUG", "Error recording transition: ${e.message}", e)
+        val (committedWord, commitSucceeded) = committedResult
+        if (commitSucceeded) {
+            advanceWordContext(committedWord)
         }
-        lastCommittedWord = committed
         composingWord.clear()
         keyboardView?.hideClipboardPasteChip()
 
-        // Fetch next word predictions safely
+        if (commitSucceeded) {
+            requestNextWordPredictionsForContext(lastCommittedWord, prevLastCommittedWord.ifEmpty { null })
+        }
+    }
+
+    private fun resetWordContext() {
+        lastCommittedWord = ""
+        prevLastCommittedWord = ""
+    }
+
+    private fun advanceWordContext(committedWord: String) {
+        val clean = WordTokenizer.normalize(committedWord)
+        if (!WordTokenizer.isValidTransitionToken(clean)) {
+            resetWordContext()
+            return
+        }
+        prevLastCommittedWord = lastCommittedWord
+        lastCommittedWord = clean
+    }
+
+    private fun flushPendingAutocorrectLearning() {
+        val pending = pendingConfirmedAutocorrect ?: return
+        pendingConfirmedAutocorrect = null
+        SuggestionEngine.learnWord(this, pending.correctedWord)
+        SuggestionEngine.recordWordTransition(
+            w1 = pending.prevWord,
+            w2 = pending.correctedWord,
+            prevPrevWord = pending.prevPrevWord.ifEmpty { null },
+            context = this
+        )
+    }
+
+    private fun requestSuggestionsForComposing(query: String) {
+        val expectedEpoch = SuggestionEngine.currentSessionEpoch()
+        SuggestionEngine.getSuggestionsAsync(
+            query = query,
+            prevWord = lastCommittedWord.ifEmpty { null },
+            prevPrevWord = prevLastCommittedWord.ifEmpty { null }
+        ) { suggestions ->
+            binding.root.post {
+                if (expectedEpoch != SuggestionEngine.currentSessionEpoch()) return@post
+                if (composingWord.toString() != query) return@post
+                showSuggestions(suggestions)
+            }
+        }
+    }
+
+    private fun requestNextWordPredictionsFromCursor(inputConnection: InputConnection) {
+        val textBefore = inputConnection.getTextBeforeCursor(64, 0)?.toString()
+        val isRecentSpace = lastLocalCommitCode == MyKeyboard.KEYCODE_SPACE &&
+            (SystemClock.uptimeMillis() - lastLocalCommitTimeMs) in 0L..400L
+
+        if (textBefore == null) {
+            // IPC lag/null: keep existing tracked context instead of hiding suggestions
+            if (lastCommittedWord.isNotEmpty()) {
+                requestNextWordPredictionsForContext(lastCommittedWord, prevLastCommittedWord.ifEmpty { null })
+            }
+            return
+        }
+
+        val trimmedEnd = textBefore.trimEnd()
+        if (trimmedEnd.isEmpty() || trimmedEnd.last() == '.' || trimmedEnd.last() == '!' || trimmedEnd.last() == '?' || trimmedEnd.last() == '\n') {
+            if (trimmedEnd.isEmpty() && isRecentSpace && lastCommittedWord.isNotEmpty()) {
+                requestNextWordPredictionsForContext(lastCommittedWord, prevLastCommittedWord.ifEmpty { null })
+                return
+            }
+            resetWordContext()
+            hideSuggestions()
+            return
+        }
+
+        val (prev, prevPrev) = WordTokenizer.extractContextWords(textBefore)
+        if (prev.isNullOrEmpty()) {
+            if (isRecentSpace && lastCommittedWord.isNotEmpty()) {
+                requestNextWordPredictionsForContext(lastCommittedWord, prevLastCommittedWord.ifEmpty { null })
+            } else {
+                resetWordContext()
+                hideSuggestions()
+            }
+            return
+        }
+        lastCommittedWord = prev
+        prevLastCommittedWord = prevPrev.orEmpty()
+        requestNextWordPredictionsForContext(prev, prevPrev)
+    }
+
+    private fun requestNextWordPredictionsForContext(prevWord: String, prevPrevWord: String?) {
+        val expectedEpoch = SuggestionEngine.currentSessionEpoch()
         try {
-            SuggestionEngine.getNextWordPredictionsAsync(committed, null) { nextWords ->
-                if (BuildConfig.DEBUG) {
-                    Log.d("IME_DEBUG", "Next word predictions: wordLen=${committed.length} count=${nextWords.size}")
-                }
+            SuggestionEngine.getNextWordPredictionsAsync(prevWord, prevPrevWord) { nextWords ->
                 binding.root.post {
+                    if (expectedEpoch != SuggestionEngine.currentSessionEpoch()) return@post
+                    if (composingWord.isNotEmpty()) return@post
                     if (nextWords.isNotEmpty()) {
                         showSuggestions(nextWords)
                     } else {
@@ -1827,7 +1965,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             binding.toolbarHolder.beVisible()
             binding.wordSuggestionsHolder.beVisible()
             binding.toolbarQuickActionsHolder.beGone()
-            binding.toolbarExpandButton.setImageResource(R.drawable.ic_chevron_right_vector)
+            binding.toolbarExpandButton.setImageResource(R.drawable.ic_gboard_grid_vector)
             binding.toolbarExpandButton.contentDescription = getString(R.string.expand_actions)
             keyboardView?.syncToolbarSlotDistribution()
         }
@@ -1848,7 +1986,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
             if (!isQuickActionsExpanded) {
                 binding.wordSuggestionsHolder.beGone()
                 binding.toolbarQuickActionsHolder.beVisible()
-                binding.toolbarExpandButton.setImageResource(R.drawable.ic_chevron_right_vector)
+                binding.toolbarExpandButton.setImageResource(R.drawable.ic_gboard_grid_vector)
                 binding.toolbarExpandButton.contentDescription = getString(R.string.expand_actions)
                 keyboardView?.syncToolbarSlotDistribution()
             }
@@ -1927,13 +2065,12 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         } catch (e: Exception) {
             // Service unattached or in testing
         }
+        flushPendingAutocorrectLearning()
         if (composingWord.isNotEmpty()) {
-            SuggestionEngine.learnWord(this, composingWord.toString())
-            SuggestionEngine.recordWordTransition(lastCommittedWord, composingWord.toString())
             composingWord.clear()
             hideSuggestions()
         }
-        lastCommittedWord = ""
+        resetWordContext()
         lastAutocorrect = null
         SuggestionEngine.onFinishSession()
     }
@@ -1942,6 +2079,7 @@ class SimpleKeyboardIME : InputMethodService(), OnKeyboardActionListener, Shared
         super.onDestroy()
         shadowDriftHandler.removeCallbacksAndMessages(null)
         InputHistoryRecordingEngine.onServiceDestroy(this)
+        SuggestionEngine.setOnInitializedListener(null)
         SuggestionEngine.clearRejections()
         cachedInputView?.let { view ->
             val parent = view.parent

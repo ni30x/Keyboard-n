@@ -2344,10 +2344,26 @@ class MyKeyboardView @JvmOverloads constructor(
         val expandParams = binding.toolbarExpandButton.layoutParams as? androidx.constraintlayout.widget.ConstraintLayout.LayoutParams ?: return
         val actionsParams = binding.toolbarQuickActionsHolder.layoutParams as? androidx.constraintlayout.widget.ConstraintLayout.LayoutParams ?: return
 
-        if (useEqualSlots) {
+        val isSuggestionMode = binding.wordSuggestionsHolder.visibility == View.VISIBLE
+        if (isSuggestionMode) {
+            val gridPadV = resources.getDimensionPixelSize(R.dimen.toolbar_grid_icon_padding_v)
+            binding.toolbarExpandButton.setPadding(0, gridPadV, 0, gridPadV)
+            expandParams.width = 0
+            expandParams.horizontalWeight = 0f
+            expandParams.startToStart = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
+            expandParams.endToStart = R.id.guideline_icon_end
+            expandParams.horizontalChainStyle = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.CHAIN_SPREAD
+            actionsParams.width = 0
+            actionsParams.horizontalWeight = 0f
+            actionsParams.startToEnd = R.id.toolbar_expand_button
+            actionsParams.endToEnd = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
+        } else if (useEqualSlots) {
+            val actionPadV = resources.getDimensionPixelSize(R.dimen.toolbar_action_icon_padding_v)
+            binding.toolbarExpandButton.setPadding(0, actionPadV, 0, actionPadV)
             val actionCount = if (binding.voiceInputButton.visibility == View.VISIBLE) 4 else 3
             expandParams.width = 0
             expandParams.horizontalWeight = 1f
+            expandParams.startToStart = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
             expandParams.endToStart = R.id.toolbar_quick_actions_holder
             expandParams.horizontalChainStyle = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.CHAIN_SPREAD
             actionsParams.width = 0
@@ -2355,8 +2371,11 @@ class MyKeyboardView @JvmOverloads constructor(
             actionsParams.startToEnd = R.id.toolbar_expand_button
             actionsParams.endToEnd = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
         } else {
+            val gridPadV = resources.getDimensionPixelSize(R.dimen.toolbar_grid_icon_padding_v)
+            binding.toolbarExpandButton.setPadding(0, gridPadV, 0, gridPadV)
             expandParams.width = resources.getDimensionPixelSize(R.dimen.toolbar_touch_target_min)
             expandParams.horizontalWeight = 0f
+            expandParams.startToStart = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.PARENT_ID
             expandParams.endToStart = androidx.constraintlayout.widget.ConstraintLayout.LayoutParams.UNSET
             actionsParams.width = 0
             actionsParams.horizontalWeight = 0f

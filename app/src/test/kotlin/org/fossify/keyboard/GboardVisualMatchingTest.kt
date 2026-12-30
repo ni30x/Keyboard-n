@@ -37,24 +37,99 @@ class GboardVisualMatchingTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val res = context.resources
         val density = res.displayMetrics.density
+        val scaledDensity = res.displayMetrics.scaledDensity
 
-        assertEquals(45f * density, res.getDimension(R.dimen.toolbar_height), 0.5f)
+        assertEquals(34f * density, res.getDimension(R.dimen.toolbar_height), 0.5f)
         assertEquals(20f * density, res.getDimension(R.dimen.toolbar_icon_size), 0.5f)
+        assertEquals(11f * density, res.getDimension(R.dimen.toolbar_grid_icon_padding_v), 0.5f)
+        assertEquals(16f * scaledDensity, res.getDimension(R.dimen.suggestion_text_size), 0.5f)
+        assertEquals(1f * density, res.getDimension(R.dimen.suggestion_divider_width), 0.5f)
+        assertEquals(15f * density, res.getDimension(R.dimen.suggestion_divider_height), 0.5f)
+        assertEquals(Color.parseColor("#1F1F1F"), ContextCompat.getColor(context, R.color.suggestion_toolbar_bg))
+        assertEquals(Color.parseColor("#555555"), ContextCompat.getColor(context, R.color.suggestion_divider_color))
 
         val root = LayoutInflater.from(context).inflate(R.layout.keyboard_view_keyboard, null)
-        assertNotNull(root.findViewById<ImageView>(R.id.toolbar_expand_button))
+        val toolbarHolder = root.findViewById<View>(R.id.toolbar_holder)
+        val expandBtn = root.findViewById<ImageView>(R.id.toolbar_expand_button)
+        assertNotNull(toolbarHolder)
+        assertNotNull(expandBtn)
         assertNotNull(root.findViewById<ImageView>(R.id.toolbar_emoji_button))
         assertNotNull(root.findViewById<ImageView>(R.id.pinned_clipboard_items))
         assertNotNull(root.findViewById<ImageView>(R.id.settings_cog))
         assertEquals(View.GONE, root.findViewById<View>(R.id.suggestions_holder).visibility)
 
-        // Word suggestions use equal 1:1:1 weights
-        val left = root.findViewById<TextView>(R.id.suggestion_left).layoutParams as android.widget.LinearLayout.LayoutParams
-        val center = root.findViewById<TextView>(R.id.suggestion_center).layoutParams as android.widget.LinearLayout.LayoutParams
-        val right = root.findViewById<TextView>(R.id.suggestion_right).layoutParams as android.widget.LinearLayout.LayoutParams
+        // Four-square grid icon is 12dp x 12dp and centered at 5.33% via guideline_icon_end (10.67%)
+        val gridDrawable = ContextCompat.getDrawable(context, R.drawable.ic_gboard_grid_vector)
+        assertNotNull(gridDrawable)
+        assertEquals((12f * density).toInt(), gridDrawable!!.intrinsicWidth)
+        assertEquals((12f * density).toInt(), gridDrawable.intrinsicHeight)
+
+        val iconEndParams = root.findViewById<View>(R.id.guideline_icon_end).layoutParams
+            as androidx.constraintlayout.widget.ConstraintLayout.LayoutParams
+        val suggestStartParams = root.findViewById<View>(R.id.guideline_suggest_start).layoutParams
+            as androidx.constraintlayout.widget.ConstraintLayout.LayoutParams
+        val suggestEndParams = root.findViewById<View>(R.id.guideline_suggest_end).layoutParams
+            as androidx.constraintlayout.widget.ConstraintLayout.LayoutParams
+        assertEquals(0.1067f, iconEndParams.guidePercent, 0.0005f)
+        assertEquals(0.0968f, suggestStartParams.guidePercent, 0.0005f)
+        assertEquals(0.9002f, suggestEndParams.guidePercent, 0.0005f)
+
+        // Word suggestions use equal 1:1:1 weights, 16sp text, and centered baseline alignment
+        val leftView = root.findViewById<TextView>(R.id.suggestion_left)
+        val centerView = root.findViewById<TextView>(R.id.suggestion_center)
+        val rightView = root.findViewById<TextView>(R.id.suggestion_right)
+        val left = leftView.layoutParams as android.widget.LinearLayout.LayoutParams
+        val center = centerView.layoutParams as android.widget.LinearLayout.LayoutParams
+        val right = rightView.layoutParams as android.widget.LinearLayout.LayoutParams
         assertEquals(1f, left.weight, 0.01f)
         assertEquals(1f, center.weight, 0.01f)
         assertEquals(1f, right.weight, 0.01f)
+        assertEquals(16f * scaledDensity, leftView.textSize, 0.5f)
+        assertEquals(16f * scaledDensity, centerView.textSize, 0.5f)
+        assertEquals(16f * scaledDensity, rightView.textSize, 0.5f)
+        assertFalse(leftView.includeFontPadding)
+        assertFalse(centerView.includeFontPadding)
+        assertFalse(rightView.includeFontPadding)
+
+        // Dividers are 1dp x 15dp at full opacity
+        val div1 = root.findViewById<View>(R.id.suggestion_divider_1)
+        val div2 = root.findViewById<View>(R.id.suggestion_divider_2)
+        assertEquals(res.getDimensionPixelSize(R.dimen.suggestion_divider_width), div1.layoutParams.width)
+        assertEquals(res.getDimensionPixelSize(R.dimen.suggestion_divider_height), div1.layoutParams.height)
+        assertEquals(res.getDimensionPixelSize(R.dimen.suggestion_divider_width), div2.layoutParams.width)
+        assertEquals(res.getDimensionPixelSize(R.dimen.suggestion_divider_height), div2.layoutParams.height)
+        assertEquals(1f, div1.alpha, 0.01f)
+        assertEquals(1f, div2.alpha, 0.01f)
+
+        // Verify responsive layout math at reference width (264.4dp)
+        val refWidthPx = (264.4f * density).toInt()
+        val heightPx = res.getDimensionPixelSize(R.dimen.toolbar_height)
+        val holder = root.findViewById<View>(R.id.word_suggestions_holder)
+        holder.visibility = View.VISIBLE
+        leftView.visibility = View.VISIBLE
+        div1.visibility = View.VISIBLE
+        centerView.visibility = View.VISIBLE
+        div2.visibility = View.VISIBLE
+        rightView.visibility = View.VISIBLE
+        toolbarHolder.measure(
+            View.MeasureSpec.makeMeasureSpec(refWidthPx, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+        )
+        toolbarHolder.layout(0, 0, refWidthPx, heightPx)
+
+        val iconCenterDp = (expandBtn.left + expandBtn.right) / 2f / density
+        val s1CenterDp = (holder.left + (leftView.left + leftView.right) / 2f) / density
+        val s2CenterDp = (holder.left + (centerView.left + centerView.right) / 2f) / density
+        val s3CenterDp = (holder.left + (rightView.left + rightView.right) / 2f) / density
+        val d1CenterDp = (holder.left + (div1.left + div1.right) / 2f) / density
+        val d2CenterDp = (holder.left + (div2.left + div2.right) / 2f) / density
+
+        assertEquals(14.1f, iconCenterDp, 0.5f)
+        assertEquals(61.0f, s1CenterDp, 1.0f)
+        assertEquals(131.8f, s2CenterDp, 1.0f)
+        assertEquals(202.7f, s3CenterDp, 1.0f)
+        assertEquals(94.5f, d1CenterDp, 2.5f)
+        assertEquals(169.1f, d2CenterDp, 2.5f)
     }
 
     @Test
@@ -234,14 +309,62 @@ class GboardVisualMatchingTest {
         // Symbol page 2 retains $ so no currency symbol is lost
         assertTrue(sym2.mKeys.orEmpty().any { it.label.toString() == "$" })
 
-        // Calculator keypad aligns 1/4/7 columns vertically across rows 0..2
+        // Calculator keypad matches Gboard: unified (+, -, *, /) panel, wider 1-9/0, aligned bottom row
+        assertTrue(calcPad.isCalculatorPad)
+        assertFalse(calcPad.isNumberPad)
         val calcKeys = calcPad.mKeys.orEmpty()
+        assertFalse(calcKeys.any { it.label.toString() == "(" || it.label.toString() == ")" })
+
+        val opKeys = calcKeys.filter { it.role == MyKeyboard.KEY_ROLE_CALC_OP }
+        assertEquals(listOf("+", "-", "*", "/"), opKeys.map { it.label.toString() })
+        assertTrue(opKeys.all { it.x == calcPad.calcOpPanelBounds.left && it.width == calcPad.calcOpPanelBounds.width() })
+        assertEquals(calcPad.calcOpPanelBounds.top, opKeys.first().y)
+        assertEquals(calcPad.calcOpPanelBounds.bottom, opKeys.last().y + opKeys.last().height)
+        for (i in 0 until opKeys.lastIndex) {
+            assertEquals(opKeys[i].y + opKeys[i].height, opKeys[i + 1].y)
+        }
+
         val row0One = calcKeys.first { it.label.toString() == "1" }
+        val row0Two = calcKeys.first { it.label.toString() == "2" }
+        val row0Three = calcKeys.first { it.label.toString() == "3" }
+        val row0Pct = calcKeys.first { it.label.toString() == "%" }
         val row1Four = calcKeys.first { it.label.toString() == "4" }
         val row2Seven = calcKeys.first { it.label.toString() == "7" }
+        val abcKey = calcKeys.first { it.label.toString() == "ABC" }
+        val symKey = calcKeys.first { it.label.toString() == "!?#" }
+        val zeroKey = calcKeys.first { it.label.toString() == "0" }
+        val enterKey = calcKeys.first { it.code == MyKeyboard.KEYCODE_ENTER }
+
         assertEquals(row0One.x, row1Four.x)
         assertEquals(row1Four.x, row2Seven.x)
-        assertFalse(calcPad.isNumberPad)
+        assertEquals(opKeys.first().x, abcKey.x)
+        assertEquals(opKeys.first().width, abcKey.width)
+        assertEquals(row0Two.x, zeroKey.x)
+        assertEquals(row0Two.width, zeroKey.width)
+        assertEquals(row0Pct.x, enterKey.x)
+        assertEquals(row0Pct.width, enterKey.width)
+        assertEquals(row0One.x + row0One.width, symKey.x + symKey.width)
+        assertEquals(row0Three.x + row0Three.width, calcKeys.first { it.label.toString() == "." }.let { it.x + it.width })
+
+        // Only ABC and Enter are pills (Enter renders via getNumpadEnterBackground); !?# is a rounded rectangle
+        val renderer = KeyboardRenderer(context, View(context))
+        renderer.precompute(calcKeys, calcPad, calcPad.mMinWidth, calcPad.mHeight, isShifted = false)
+        assertTrue(renderer.getRenderInfoForTest(calcKeys.indexOf(abcKey))!!.isPillKey)
+        assertTrue(renderer.getRenderInfoForTest(calcKeys.indexOf(enterKey))!!.isEnterKey)
+        assertFalse(renderer.getRenderInfoForTest(calcKeys.indexOf(symKey))!!.isPillKey)
+
+        // KeyDetector resolves each stacked operator key and digit key accurately without overlap
+        val detector = org.fossify.keyboard.views.KeyDetector(calcKeys, calcPad.mMinWidth, calcPad.mHeight)
+        for (opKey in opKeys) {
+            val hit = detector.detectBestKeyIndex(opKey.x + opKey.width / 2f, opKey.y + opKey.height / 2f)
+            assertEquals(opKey.label.toString(), calcKeys[hit].label.toString())
+        }
+        val hitOne = detector.detectBestKeyIndex(row0One.x + row0One.width / 2f, row0One.y + row0One.height / 2f)
+        val hitFour = detector.detectBestKeyIndex(row1Four.x + row1Four.width / 2f, row1Four.y + row1Four.height / 2f)
+        val hitSeven = detector.detectBestKeyIndex(row2Seven.x + row2Seven.width / 2f, row2Seven.y + row2Seven.height / 2f)
+        assertEquals("1", calcKeys[hitOne].label.toString())
+        assertEquals("4", calcKeys[hitFour].label.toString())
+        assertEquals("7", calcKeys[hitSeven].label.toString())
     }
 
     @Test

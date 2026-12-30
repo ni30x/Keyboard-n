@@ -52,7 +52,10 @@ class KeyRenderInfo(
     var isShiftKey: Boolean = false
     var isDeleteKey: Boolean = false
     var isPillKey: Boolean = false
-    val isFunctionKey: Boolean get() = isEnterKey || isSpaceKey || isShiftKey || isDeleteKey || isPillKey || key.code < 0 || key.icon != null
+    var isCalcPadKey: Boolean = false
+    var isCalcOpKey: Boolean = false
+    var isCalcFunctionalKey: Boolean = false
+    val isFunctionKey: Boolean get() = isEnterKey || isSpaceKey || isShiftKey || isDeleteKey || isPillKey || isCalcOpKey || key.code < 0 || key.icon != null
 
     // Release fade animation tracking
     var releaseFadeStartTime: Long = 0L

@@ -78,6 +78,75 @@ class KeyDetector(
             return geometries
         }
 
+        // Dedicated non-overlapping tiling for calculator keypad's stacked left operator column (+, -, *, /)
+        val calcOpGeoms = geometries.filter { it.key.role == MyKeyboard.KEY_ROLE_CALC_OP }.sortedBy { it.drawnTop }
+        if (calcOpGeoms.size == 4) {
+            val mainGeoms = geometries.filter { it.key.role != MyKeyboard.KEY_ROLE_CALC_OP }
+            val rows = ArrayList<ArrayList<KeyGeometry>>()
+            val sortedMain = mainGeoms.sortedWith(compareBy({ it.drawnTop }, { it.drawnLeft }))
+            var currentRow = ArrayList<KeyGeometry>()
+            var currentRowY = -1000f
+            for (geom in sortedMain) {
+                if (currentRow.isEmpty() || abs(geom.drawnTop - currentRowY) < 16f) {
+                    currentRow.add(geom)
+                    if (currentRow.size == 1) currentRowY = geom.drawnTop
+                } else {
+                    rows.add(currentRow)
+                    currentRow = ArrayList()
+                    currentRow.add(geom)
+                    currentRowY = geom.drawnTop
+                }
+            }
+            if (currentRow.isNotEmpty()) rows.add(currentRow)
+
+            // Horizontal boundary between operator column and rows 0..2 main keys
+            val opRight = calcOpGeoms.maxOf { it.drawnRight }
+            val col1Left = if (rows.size >= 3) {
+                (0..2).minOf { r -> rows[r].minOf { it.drawnLeft } }
+            } else {
+                opRight
+            }
+            val opBoundaryX = (opRight + col1Left) / 2f
+
+            // Horizontal tiling for main rows (rows 0..2 start at opBoundaryX; bottom row starts at 0)
+            for ((rIdx, row) in rows.withIndex()) {
+                row.sortBy { it.drawnLeft }
+                if (row.isEmpty()) continue
+                row[0].touchLeft = if (rIdx < rows.lastIndex) opBoundaryX else 0f
+                for (i in 0 until row.size - 1) {
+                    val midX = (row[i].drawnRight + row[i + 1].drawnLeft) / 2f
+                    row[i].touchRight = midX
+                    row[i + 1].touchLeft = midX
+                }
+                row[row.lastIndex].touchRight = keyboardWidth.toFloat()
+            }
+
+            // Vertical tiling for main rows
+            val rowCount = rows.size
+            if (rowCount > 0) {
+                for (geom in rows[0]) geom.touchTop = 0f
+                for (r in 0 until rowCount - 1) {
+                    val bottomCurrent = rows[r].maxOfOrNull { it.drawnBottom } ?: 0f
+                    val topNext = rows[r + 1].minOfOrNull { it.drawnTop } ?: keyboardHeight.toFloat()
+                    val midY = (bottomCurrent + topNext) / 2f
+                    for (geom in rows[r]) geom.touchBottom = midY
+                    for (geom in rows[r + 1]) geom.touchTop = midY
+                }
+                for (geom in rows[rowCount - 1]) geom.touchBottom = keyboardHeight.toFloat()
+            }
+
+            // Vertical tiling for the 4 stacked operator keys strictly inside [0, opBoundaryX] x [0, bottomRowMidY]
+            val bottomRowTouchTop = if (rowCount >= 2) rows[rowCount - 1].minOf { it.touchTop } else keyboardHeight.toFloat()
+            for (i in calcOpGeoms.indices) {
+                val g = calcOpGeoms[i]
+                g.touchLeft = 0f
+                g.touchRight = opBoundaryX
+                g.touchTop = if (i == 0) 0f else (calcOpGeoms[i - 1].drawnBottom + g.drawnTop) / 2f
+                g.touchBottom = if (i == calcOpGeoms.lastIndex) bottomRowTouchTop else (g.drawnBottom + calcOpGeoms[i + 1].drawnTop) / 2f
+            }
+            return geometries
+        }
+
         // Group keys by row (keys within 16px vertical difference belong to same row)
         val rows = ArrayList<ArrayList<KeyGeometry>>()
         val sortedKeys = geometries.sortedWith(compareBy({ it.drawnTop }, { it.drawnLeft }))

@@ -220,6 +220,12 @@ class KeyboardRenderer(
     private val mPopupElevation: Float = context.resources.getDimension(R.dimen.key_popup_elevation)
     private val mPopupEdgePadding: Float = context.resources.getDimension(R.dimen.key_popup_edge_padding)
     private val mActionKeyIconSize: Int = context.resources.getDimensionPixelSize(R.dimen.action_key_icon_size)
+    private val mKeyCornerRadius: Float = context.resources.getDimension(R.dimen.key_corner_radius)
+    private val mCalcOpPanelRect = RectF()
+    private val mCalcOpPanelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private var mIsCalculatorPad: Boolean = false
 
     /**
      * Updates styling colors and typography specifications.
@@ -296,6 +302,12 @@ class KeyboardRenderer(
         }
         val boldTypeface = mCachedBoldTypeface ?: customTypeface
         val isNumPad = keyboard?.isNumberPad == true
+        mIsCalculatorPad = keyboard?.isCalculatorPad == true
+        if (mIsCalculatorPad && keyboard != null) {
+            mCalcOpPanelRect.set(keyboard.calcOpPanelBounds)
+        } else {
+            mCalcOpPanelRect.setEmpty()
+        }
 
         for (i in keys.indices) {
             val key = keys[i]
@@ -308,7 +320,20 @@ class KeyboardRenderer(
             info.isSpaceKey = key.code == KEYCODE_SPACE
             info.isShiftKey = key.code == KEYCODE_SHIFT
             info.isDeleteKey = key.code == KEYCODE_DELETE
-            info.isPillKey = isNumPad || key.code == KEYCODE_MODE_CHANGE || key.code == KEYCODE_SYMBOLS_MODE_CHANGE
+            info.isCalcPadKey = mIsCalculatorPad
+            info.isCalcOpKey = mIsCalculatorPad && key.role == MyKeyboard.KEY_ROLE_CALC_OP
+            info.isCalcFunctionalKey = mIsCalculatorPad && (
+                info.isCalcOpKey ||
+                    info.isSpaceKey ||
+                    info.isDeleteKey ||
+                    key.label.toString() == "%" ||
+                    key.label.toString() == "," ||
+                    key.label.toString() == "."
+                )
+            // On calculator keypad, only ABC and Enter are full pills; !?# is a rounded rectangle like Gboard
+            info.isPillKey = isNumPad ||
+                key.code == KEYCODE_MODE_CHANGE ||
+                (!mIsCalculatorPad && key.code == KEYCODE_SYMBOLS_MODE_CHANGE)
 
             val rawLabel = key.label.toString()
             val adjustedLabel = if (isShifted && rawLabel.length == 1) {
@@ -345,14 +370,42 @@ class KeyboardRenderer(
                     info.sublabelX = key.x + startX + numW + gap + subW / 2f
                     info.sublabelY = key.y + (key.height / 2f) + ((mSmallTextPaint.textSize - mSmallTextPaint.descent()) / 2f)
                 } else {
-                    if (info.isSpaceKey && adjustedLabel.length > 1) {
+                    val scaledDensity = context.resources.displayMetrics.scaledDensity
+                    if (mIsCalculatorPad) {
+                        when {
+                            info.isCalcOpKey -> {
+                                info.labelTextSize = 20f * scaledDensity
+                                info.labelTypeface = customTypeface
+                            }
+                            adjustedLabel.length == 1 && adjustedLabel[0].isDigit() -> {
+                                info.labelTextSize = 29f * scaledDensity
+                                info.labelTypeface = customTypeface
+                            }
+                            adjustedLabel == "%" || adjustedLabel == "=" -> {
+                                info.labelTextSize = 22f * scaledDensity
+                                info.labelTypeface = customTypeface
+                            }
+                            adjustedLabel == "," || adjustedLabel == "." -> {
+                                info.labelTextSize = 24f * scaledDensity
+                                info.labelTypeface = customTypeface
+                            }
+                            adjustedLabel.length > 1 -> {
+                                info.labelTextSize = 15f * scaledDensity
+                                info.labelTypeface = if (key.code == KEYCODE_MODE_CHANGE) boldTypeface else customTypeface
+                            }
+                            else -> {
+                                info.labelTextSize = 22f * scaledDensity
+                                info.labelTypeface = customTypeface
+                            }
+                        }
+                    } else if (info.isSpaceKey && adjustedLabel.length > 1) {
                         info.labelTextSize = mSpaceBarTextSize
                         info.labelTypeface = customTypeface
                     } else if (adjustedLabel.length > 1) {
                         info.labelTextSize = mLabelTextSize
                         info.labelTypeface = boldTypeface
                     } else if (isNumPad) {
-                        info.labelTextSize = 24f * context.resources.displayMetrics.scaledDensity
+                        info.labelTextSize = 24f * scaledDensity
                         info.labelTypeface = customTypeface
                     } else {
                         info.labelTextSize = mKeyTextSize
@@ -374,10 +427,17 @@ class KeyboardRenderer(
                         info.multilineRowY = rowYs
                         info.labelX = key.x + key.width / 2f
                     } else {
-                        val isAlphabetGlyph = !isNumPad && !info.isSpaceKey && !info.isPillKey &&
+                        val isAlphabetGlyph = !isNumPad && !mIsCalculatorPad && !info.isSpaceKey && !info.isPillKey &&
                             adjustedLabel.length == 1 && adjustedLabel[0].isLetter()
                         info.labelX = key.x + key.width / 2f
                         info.labelY = if (isAlphabetGlyph) {
+                            computeSingleLetterBaselineY(
+                                keyY = key.y,
+                                keyHeight = key.height,
+                                ascent = mMainTextPaint.ascent(),
+                                descent = mMainTextPaint.descent()
+                            )
+                        } else if (mIsCalculatorPad && (adjustedLabel.length == 1 && (adjustedLabel[0].isDigit() || adjustedLabel == "%" || adjustedLabel == "=" || info.isCalcOpKey))) {
                             computeSingleLetterBaselineY(
                                 keyY = key.y,
                                 keyHeight = key.height,
@@ -453,6 +513,12 @@ class KeyboardRenderer(
 
         val canvas = mStaticCanvas ?: return
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+
+        // Draw unified left operator panel once behind (+, -, *, /) on calculator keypad
+        if (mIsCalculatorPad && !mCalcOpPanelRect.isEmpty) {
+            mCalcOpPanelPaint.color = mPalette?.functionalKeyColor ?: mKeyColor
+            canvas.drawRoundRect(mCalcOpPanelRect, mKeyCornerRadius, mKeyCornerRadius, mCalcOpPanelPaint)
+        }
 
         for (info in mRenderInfos) {
             drawSingleKey(canvas, info, isPressed = false, alphaFactor = 1.0f)
@@ -551,30 +617,40 @@ class KeyboardRenderer(
         val palette = mPalette
 
         // 1. Draw key background
-        val bgDrawable = when {
-            info.isEnterKey -> getNumpadEnterBackground()
-            info.isDeleteKey && info.isPillKey -> getNumpadBackspaceBackground()
-            info.isPillKey -> getPillKeyBackground()
-            info.isSpaceKey && info.label.length > 1 -> getSpaceKeyBackground()
-            else -> mKeyBackgroundDrawable
-        }
-
-        if (bgDrawable != null) {
-            bgDrawable.setBounds(keyRect.left, keyRect.top, keyRect.right, keyRect.bottom)
-            bgDrawable.state = if (isPressed) {
-                intArrayOf(android.R.attr.state_pressed)
-            } else {
-                intArrayOf()
+        if (info.isCalcOpKey) {
+            // Unified panel is pre-drawn in static bitmap; draw pressed highlight strictly inside operator slice
+            if (isPressed) {
+                val baseColor = palette?.functionalKeyColorPressed ?: mKeyColorPressed
+                mCalcOpPanelPaint.color = if (alphaFactor < 1.0f) baseColor.adjustAlpha(alphaFactor) else baseColor
+                mTempRectF.set(keyRect)
+                canvas.drawRoundRect(mTempRectF, mKeyCornerRadius, mKeyCornerRadius, mCalcOpPanelPaint)
+            }
+        } else {
+            val bgDrawable = when {
+                info.isEnterKey -> getNumpadEnterBackground()
+                info.isDeleteKey && info.isPillKey -> getNumpadBackspaceBackground()
+                info.isPillKey -> getPillKeyBackground()
+                !info.isCalcPadKey && info.isSpaceKey && info.label.length > 1 -> getSpaceKeyBackground()
+                else -> mKeyBackgroundDrawable
             }
 
-            val keyColor = when {
-                info.isEnterKey -> if (isPressed) (palette?.enterKeyColorPressed ?: mPrimaryColor) else (palette?.enterKeyColor ?: mPrimaryColor)
-                info.isPillKey || (info.isDeleteKey && info.isPillKey) || info.isDeleteKey || info.isShiftKey -> if (isPressed) (palette?.functionalKeyColorPressed ?: mKeyColorPressed) else (palette?.functionalKeyColor ?: mKeyColor)
-                else -> if (isPressed) (palette?.letterKeyColorPressed ?: mKeyColorPressed) else (palette?.letterKeyColor ?: mKeyColor)
+            if (bgDrawable != null) {
+                bgDrawable.setBounds(keyRect.left, keyRect.top, keyRect.right, keyRect.bottom)
+                bgDrawable.state = if (isPressed) {
+                    intArrayOf(android.R.attr.state_pressed)
+                } else {
+                    intArrayOf()
+                }
+
+                val keyColor = when {
+                    info.isEnterKey -> if (isPressed) (palette?.enterKeyColorPressed ?: mPrimaryColor) else (palette?.enterKeyColor ?: mPrimaryColor)
+                    info.isCalcFunctionalKey || info.isPillKey || info.isDeleteKey || info.isShiftKey -> if (isPressed) (palette?.functionalKeyColorPressed ?: mKeyColorPressed) else (palette?.functionalKeyColor ?: mKeyColor)
+                    else -> if (isPressed) (palette?.letterKeyColorPressed ?: mKeyColorPressed) else (palette?.letterKeyColor ?: mKeyColor)
+                }
+                val color = if (isPressed && alphaFactor < 1.0f) keyColor.adjustAlpha(alphaFactor) else keyColor
+                bgDrawable.applyColorFilter(color)
+                bgDrawable.draw(canvas)
             }
-            val color = if (isPressed && alphaFactor < 1.0f) keyColor.adjustAlpha(alphaFactor) else keyColor
-            bgDrawable.applyColorFilter(color)
-            bgDrawable.draw(canvas)
         }
 
         // 2. Draw Text / Labels

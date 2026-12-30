@@ -1,0 +1,168 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 2,
+    "identityHash": "4df15b8809ced39a1a3f2a8982be8f43",
+    "entities": [
+      {
+        "tableName": "learned_words",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`word` TEXT NOT NULL, `frequency` INTEGER NOT NULL, `last_used` INTEGER NOT NULL, `language` TEXT NOT NULL DEFAULT 'en', `source` TEXT NOT NULL DEFAULT 'history', `is_blacklisted` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`word`))",
+        "fields": [
+          {
+            "fieldPath": "word",
+            "columnName": "word",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "frequency",
+            "columnName": "frequency",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastUsed",
+            "columnName": "last_used",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "language",
+            "columnName": "language",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "'en'"
+          },
+          {
+            "fieldPath": "source",
+            "columnName": "source",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "'history'"
+          },
+          {
+            "fieldPath": "isBlacklisted",
+            "columnName": "is_blacklisted",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "word"
+          ]
+        }
+      },
+      {
+        "tableName": "learned_transitions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`prev_word` TEXT NOT NULL, `prev_prev_word` TEXT NOT NULL, `next_word` TEXT NOT NULL, `language` TEXT NOT NULL DEFAULT 'en', `count` INTEGER NOT NULL, `last_used` INTEGER NOT NULL, `source` TEXT NOT NULL DEFAULT 'history', PRIMARY KEY(`prev_word`, `prev_prev_word`, `next_word`, `language`))",
+        "fields": [
+          {
+            "fieldPath": "prevWord",
+            "columnName": "prev_word",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "prevPrevWord",
+            "columnName": "prev_prev_word",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nextWord",
+            "columnName": "next_word",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "language",
+            "columnName": "language",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "'en'"
+          },
+          {
+            "fieldPath": "count",
+            "columnName": "count",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastUsed",
+            "columnName": "last_used",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "source",
+            "columnName": "source",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "'history'"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "prev_word",
+            "prev_prev_word",
+            "next_word",
+            "language"
+          ]
+        }
+      },
+      {
+        "tableName": "rejected_suggestions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`typed` TEXT NOT NULL, `rejected` TEXT NOT NULL, `language` TEXT NOT NULL DEFAULT 'en', `count` INTEGER NOT NULL, `last_used` INTEGER NOT NULL, PRIMARY KEY(`typed`, `rejected`, `language`))",
+        "fields": [
+          {
+            "fieldPath": "typed",
+            "columnName": "typed",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rejected",
+            "columnName": "rejected",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "language",
+            "columnName": "language",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "'en'"
+          },
+          {
+            "fieldPath": "count",
+            "columnName": "count",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastUsed",
+            "columnName": "last_used",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "typed",
+            "rejected",
+            "language"
+          ]
+        }
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '4df15b8809ced39a1a3f2a8982be8f43')"
+    ]
+  }
+}

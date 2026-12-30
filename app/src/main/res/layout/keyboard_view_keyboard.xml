@@ -9,22 +9,44 @@
         android:id="@+id/toolbar_holder"
         android:layout_width="match_parent"
         android:layout_height="@dimen/toolbar_height"
+        android:background="@color/suggestion_toolbar_bg"
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
 
+        <androidx.constraintlayout.widget.Guideline
+            android:id="@+id/guideline_icon_end"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            app:layout_constraintGuide_percent="0.1067" />
+
+        <androidx.constraintlayout.widget.Guideline
+            android:id="@+id/guideline_suggest_start"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            app:layout_constraintGuide_percent="0.0968" />
+
+        <androidx.constraintlayout.widget.Guideline
+            android:id="@+id/guideline_suggest_end"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            app:layout_constraintGuide_percent="0.9002" />
+
         <ImageView
             android:id="@+id/toolbar_expand_button"
-            android:layout_width="@dimen/toolbar_touch_target_min"
+            android:layout_width="0dp"
             android:layout_height="match_parent"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/expand_actions"
-            android:paddingTop="@dimen/toolbar_icon_padding_v"
-            android:paddingBottom="@dimen/toolbar_icon_padding_v"
+            android:paddingTop="@dimen/toolbar_grid_icon_padding_v"
+            android:paddingBottom="@dimen/toolbar_grid_icon_padding_v"
             android:scaleType="fitCenter"
-            android:src="@drawable/ic_chevron_right_vector"
+            android:src="@drawable/ic_gboard_grid_vector"
             app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toStartOf="@+id/toolbar_quick_actions_holder"
+            app:layout_constraintEnd_toStartOf="@+id/guideline_icon_end"
             app:layout_constraintHorizontal_chainStyle="packed"
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toTopOf="parent" />
@@ -53,8 +75,8 @@
             android:layout_height="match_parent"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/clear_clipboard_data"
-            android:paddingTop="@dimen/toolbar_icon_padding_v"
-            android:paddingBottom="@dimen/toolbar_icon_padding_v"
+            android:paddingTop="@dimen/toolbar_action_icon_padding_v"
+            android:paddingBottom="@dimen/toolbar_action_icon_padding_v"
             android:scaleType="fitCenter"
             android:src="@drawable/ic_delete_vector"
             android:visibility="gone"
@@ -125,8 +147,8 @@
                 android:minWidth="@dimen/emoji_nav_touch_size"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/switch_to_voice_typing"
-                android:paddingTop="@dimen/toolbar_icon_padding_v"
-                android:paddingBottom="@dimen/toolbar_icon_padding_v"
+                android:paddingTop="@dimen/toolbar_action_icon_padding_v"
+                android:paddingBottom="@dimen/toolbar_action_icon_padding_v"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_microphone_vector" />
 
@@ -138,8 +160,8 @@
                 android:minWidth="@dimen/emoji_nav_touch_size"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/emojis"
-                android:paddingTop="@dimen/toolbar_icon_padding_v"
-                android:paddingBottom="@dimen/toolbar_icon_padding_v"
+                android:paddingTop="@dimen/toolbar_action_icon_padding_v"
+                android:paddingBottom="@dimen/toolbar_action_icon_padding_v"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_emoji_emotions_outline_vector" />
 
@@ -151,8 +173,8 @@
                 android:minWidth="@dimen/emoji_nav_touch_size"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/clipboard_pinned"
-                android:paddingTop="@dimen/toolbar_icon_padding_v"
-                android:paddingBottom="@dimen/toolbar_icon_padding_v"
+                android:paddingTop="@dimen/toolbar_action_icon_padding_v"
+                android:paddingBottom="@dimen/toolbar_action_icon_padding_v"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_clipboard_vector" />
 
@@ -164,8 +186,8 @@
                 android:minWidth="@dimen/emoji_nav_touch_size"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/settings"
-                android:paddingTop="@dimen/toolbar_icon_padding_v"
-                android:paddingBottom="@dimen/toolbar_icon_padding_v"
+                android:paddingTop="@dimen/toolbar_action_icon_padding_v"
+                android:paddingBottom="@dimen/toolbar_action_icon_padding_v"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_settings_cog_vector" />
 
@@ -175,12 +197,13 @@
             android:id="@+id/word_suggestions_holder"
             android:layout_width="0dp"
             android:layout_height="match_parent"
+            android:background="@color/suggestion_toolbar_bg"
             android:orientation="horizontal"
             android:gravity="center"
             android:visibility="gone"
             app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toEndOf="parent"
-            app:layout_constraintStart_toEndOf="@+id/toolbar_expand_button"
+            app:layout_constraintEnd_toEndOf="@+id/guideline_suggest_end"
+            app:layout_constraintStart_toStartOf="@+id/guideline_suggest_start"
             app:layout_constraintTop_toTopOf="parent">
 
             <TextView
@@ -192,19 +215,18 @@
                 android:includeFontPadding="false"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
-                android:textSize="14sp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:textSize="@dimen/suggestion_text_size"
                 android:background="?android:attr/selectableItemBackground"
                 tools:text="suggestion 1" />
 
             <View
                 android:id="@+id/suggestion_divider_1"
-                android:layout_width="1dp"
-                android:layout_height="18dp"
+                android:layout_width="@dimen/suggestion_divider_width"
+                android:layout_height="@dimen/suggestion_divider_height"
                 android:layout_gravity="center_vertical"
-                android:alpha="0.25"
-                android:background="?android:attr/textColorPrimary" />
+                android:background="@color/suggestion_divider_color" />
 
             <TextView
                 android:id="@+id/suggestion_center"
@@ -215,20 +237,19 @@
                 android:includeFontPadding="false"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
-                android:textSize="14sp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:textSize="@dimen/suggestion_text_size"
                 android:textStyle="bold"
                 android:background="?android:attr/selectableItemBackground"
                 tools:text="suggestion 2" />
 
             <View
                 android:id="@+id/suggestion_divider_2"
-                android:layout_width="1dp"
-                android:layout_height="18dp"
+                android:layout_width="@dimen/suggestion_divider_width"
+                android:layout_height="@dimen/suggestion_divider_height"
                 android:layout_gravity="center_vertical"
-                android:alpha="0.25"
-                android:background="?android:attr/textColorPrimary" />
+                android:background="@color/suggestion_divider_color" />
 
             <TextView
                 android:id="@+id/suggestion_right"
@@ -239,9 +260,9 @@
                 android:includeFontPadding="false"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:paddingStart="8dp"
-                android:paddingEnd="8dp"
-                android:textSize="14sp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:textSize="@dimen/suggestion_text_size"
                 android:background="?android:attr/selectableItemBackground"
                 tools:text="suggestion 3" />
 

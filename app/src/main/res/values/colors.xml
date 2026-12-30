@@ -54,4 +54,6 @@
     <color name="action_key_bg_dark">#4C4C4C</color>
     <color name="action_key_bg_dark_pressed">#5E5E5E</color>
     <color name="action_key_icon_dark">#E8EAED</color>
+    <color name="suggestion_toolbar_bg">#1F1F1F</color>
+    <color name="suggestion_divider_color">#555555</color>
 </resources>

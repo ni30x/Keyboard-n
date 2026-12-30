@@ -6,7 +6,9 @@ import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.core.content.ContextCompat
@@ -25,7 +27,9 @@ import java.util.Locale
 
 class HistoryAppGroupCardAdapter(
     private val onSessionClicked: (sessionWithDeletions: SessionWithDeletions) -> Unit,
-    private val onCorrectionRequested: ((sessionIds: List<Long>, currentPkg: String) -> Unit)? = null
+    private val onCorrectionRequested: ((sessionIds: List<Long>, currentPkg: String) -> Unit)? = null,
+    private val onSessionLongPressed: ((sessionWithDeletions: SessionWithDeletions, anchorView: View) -> Unit)? = null,
+    private val onSessionPreviewDismissed: (() -> Unit)? = null
 ) : RecyclerView.Adapter<HistoryAppGroupCardAdapter.GroupViewHolder>() {
 
     private val groups = ArrayList<HistoryAppGroupData>()
@@ -284,6 +288,28 @@ class HistoryAppGroupCardAdapter(
 
                 rowBinding.compactRowRoot.setOnClickListener {
                     onSessionClicked(sessionWithDeletions)
+                }
+
+                if (onSessionLongPressed != null) {
+                    var isPeekActive = false
+                    rowBinding.compactRowRoot.setOnLongClickListener { view ->
+                        isPeekActive = true
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        view.parent?.requestDisallowInterceptTouchEvent(true)
+                        onSessionLongPressed.invoke(sessionWithDeletions, view)
+                        true
+                    }
+                    rowBinding.compactRowRoot.setOnTouchListener { view, event ->
+                        if (isPeekActive && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)) {
+                            isPeekActive = false
+                            view.parent?.requestDisallowInterceptTouchEvent(false)
+                            onSessionPreviewDismissed?.invoke()
+                        }
+                        false
+                    }
+                } else {
+                    rowBinding.compactRowRoot.setOnLongClickListener(null)
+                    rowBinding.compactRowRoot.setOnTouchListener(null)
                 }
 
                 binding.appGroupRowsContainer.addView(rowBinding.root)

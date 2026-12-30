@@ -1,10 +1,15 @@
 <resources>
     <!-- Gboard exact layout dimensions -->
-    <dimen name="toolbar_height">45dp</dimen>
+    <dimen name="toolbar_height">34dp</dimen>
     <dimen name="toolbar_icon_size">20dp</dimen>
     <dimen name="toolbar_icon_padding_v">12.5dp</dimen>
+    <dimen name="toolbar_grid_icon_padding_v">11dp</dimen>
+    <dimen name="toolbar_action_icon_padding_v">7dp</dimen>
     <dimen name="toolbar_touch_target_min">48dp</dimen>
     <dimen name="toolbar_icon_height">24dp</dimen>
+    <dimen name="suggestion_text_size">16sp</dimen>
+    <dimen name="suggestion_divider_width">1dp</dimen>
+    <dimen name="suggestion_divider_height">15dp</dimen>
 
     <dimen name="keyboard_top_padding">10dp</dimen>
     <dimen name="key_height">47.7dp</dimen>

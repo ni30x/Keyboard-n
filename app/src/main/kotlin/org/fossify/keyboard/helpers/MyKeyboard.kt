@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.res.Resources
 import android.content.res.TypedArray
 import android.content.res.XmlResourceParser
+import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.util.TypedValue
 import android.util.Xml
@@ -57,6 +58,12 @@ class MyKeyboard {
     /** Whether this keyboard is a numeric/phone pad layout */
     var isNumberPad = false
 
+    /** Whether this keyboard is the calculator/symbols-alt keypad layout */
+    var isCalculatorPad = false
+
+    /** Unified rounded panel bounds for the stacked (+, -, *, /) left operator column on calculator pad */
+    val calcOpPanelBounds = Rect()
+
     companion object {
         private const val TAG_KEYBOARD = "Keyboard"
         private const val TAG_ROW = "Row"
@@ -76,6 +83,7 @@ class MyKeyboard {
 
         // Key roles for special keys
         const val KEY_ROLE_TOOLS = "tools"
+        const val KEY_ROLE_CALC_OP = "calc_op"
 
         // Gboard layout geometry constants (dp)
         const val KEY_HEIGHT_DP = 47.7f
@@ -528,57 +536,112 @@ class MyKeyboard {
             return
         }
 
-        val isCalculatorPad = activeRows.size == 4 &&
-            activeRows.all { it.mKeys.size in 6..7 } &&
+        val opKeys = allKeys.filter { it.role == KEY_ROLE_CALC_OP }
+        isCalculatorPad = activeRows.size == 4 &&
+            opKeys.size == 4 &&
             allKeys.count { it.label.trim() in digits } >= 10 &&
-            allKeys.any { it.label.trim() == "+" } &&
             allKeys.any { it.label.trim() == "=" || it.label.trim() == "%" }
 
         if (isCalculatorPad) {
             val res = context.resources
-            val keyHeight = (res.getDimension(R.dimen.key_height) * mKeyboardHeightMultiplier).roundToInt()
-            val bottomKeyHeight = (res.getDimension(R.dimen.bottom_key_height) * mKeyboardHeightMultiplier).roundToInt()
-            val rowPitch = (res.getDimension(R.dimen.row_pitch) * mKeyboardHeightMultiplier).roundToInt()
+            val density = res.displayMetrics.density
+            // Gboard calculator keypad vertical metrics (matches total 4-row height within ~0.5dp)
+            val calcRowHeight = (53.3f * density * mKeyboardHeightMultiplier).roundToInt()
+            val calcBottomHeight = (47.6f * density * mKeyboardHeightMultiplier).roundToInt()
+            val calcRowGap = (5.7f * density * mKeyboardHeightMultiplier).roundToInt()
+            val calcRowPitch = calcRowHeight + calcRowGap
             val topPadding = (res.getDimension(R.dimen.keyboard_top_padding) * mKeyboardHeightMultiplier).roundToInt()
             val gapBelowRow4 = (res.getDimension(R.dimen.gap_below_row4) * mKeyboardHeightMultiplier).roundToInt()
             val sideMargin = minOf(
-                res.getDimension(R.dimen.keyboard_side_padding).roundToInt(),
-                (mDisplayWidth * 0.015f).roundToInt()
+                (4.2f * density).roundToInt(),
+                (mDisplayWidth * 0.012f).roundToInt()
             ).coerceAtLeast(1)
             val visibleGap = minOf(
-                res.getDimension(R.dimen.key_gap_horizontal).roundToInt(),
-                (mDisplayWidth * 0.016f).roundToInt()
+                (5.0f * density).roundToInt(),
+                (mDisplayWidth * 0.014f).roundToInt()
             ).coerceAtLeast(1)
 
-            var maxBottomY = topPadding
-            for ((rowIndex, row) in activeRows.withIndex()) {
-                val keys = row.mKeys
-                val rowHeight = if (rowIndex == activeRows.lastIndex) bottomKeyHeight else keyHeight
-                row.defaultHeight = rowHeight
-                val rowY = topPadding + rowIndex * rowPitch
-                if (rowY + rowHeight > maxBottomY) maxBottomY = rowY + rowHeight
+            // 5-column master grid: [op 14.6%] [col1 23.6%] [col2 23.6%] [col3 23.6%] [right 14.6%]
+            val colWeights = floatArrayOf(0.146f, 0.236f, 0.236f, 0.236f, 0.146f)
+            val gridUsableW = (mDisplayWidth - 2 * sideMargin - 4 * visibleGap).coerceAtLeast(5)
+            val colLefts = IntArray(5)
+            val colRights = IntArray(5)
+            var cx = sideMargin.toFloat()
+            for (c in 0 until 5) {
+                val cw = gridUsableW * colWeights[c]
+                colLefts[c] = cx.roundToInt()
+                colRights[c] = if (c == 4) mDisplayWidth - sideMargin else (cx + cw).roundToInt()
+                cx += cw + visibleGap
+            }
 
-                val totalXmlW = keys.sumOf { it.width.coerceAtLeast(1) }.toFloat()
-                val usableW = (mDisplayWidth - 2 * sideMargin - (keys.size - 1) * visibleGap).coerceAtLeast(keys.size)
-                var curX = sideMargin.toFloat()
-                for ((keyIndex, key) in keys.withIndex()) {
-                    val keyWF = usableW * (key.width.coerceAtLeast(1) / totalXmlW)
-                    val left = curX.roundToInt()
-                    val right = if (keyIndex == keys.lastIndex) {
-                        mDisplayWidth - sideMargin
-                    } else {
-                        (curX + keyWF).roundToInt()
-                    }
-                    key.x = left
-                    key.width = (right - left).coerceAtLeast(1)
+            // Unified vertical operator panel (+, -, *, /) spanning Rows 0..2
+            val opPanelTop = topPadding
+            val opPanelBottom = topPadding + 2 * calcRowPitch + calcRowHeight
+            calcOpPanelBounds.set(colLefts[0], opPanelTop, colRights[0], opPanelBottom)
+            val opTotalHeight = (opPanelBottom - opPanelTop).coerceAtLeast(4)
+            for ((idx, opKey) in opKeys.withIndex()) {
+                val sliceTop = opPanelTop + (idx * opTotalHeight) / 4
+                val sliceBottom = if (idx == opKeys.lastIndex) opPanelBottom else opPanelTop + ((idx + 1) * opTotalHeight) / 4
+                opKey.x = colLefts[0]
+                opKey.width = (colRights[0] - colLefts[0]).coerceAtLeast(1)
+                opKey.y = sliceTop
+                opKey.height = (sliceBottom - sliceTop).coerceAtLeast(1)
+                opKey.gap = sideMargin
+            }
+
+            // Rows 0..2 main keys mapped to columns 1..4 (digits + %, space, backspace)
+            for (rowIndex in 0..2) {
+                val row = activeRows[rowIndex]
+                row.defaultHeight = calcRowHeight
+                val rowY = topPadding + rowIndex * calcRowPitch
+                val mainKeys = row.mKeys.filter { it.role != KEY_ROLE_CALC_OP }
+                for ((i, key) in mainKeys.withIndex()) {
+                    val col = (i + 1).coerceAtMost(4)
+                    key.x = colLefts[col]
+                    key.width = (colRights[col] - colLefts[col]).coerceAtLeast(1)
                     key.y = rowY
-                    key.height = rowHeight
-                    key.gap = if (keyIndex == 0) sideMargin else visibleGap
-                    curX += keyWF + visibleGap
+                    key.height = calcRowHeight
+                    key.gap = visibleGap
                 }
             }
+
+            // Row 3 (bottom row) locked strictly to master columns above:
+            // [ABC = col0] [, + !?# = col1 (9.9 : 13.7)] [0 = col2] [= + . = col3 (13.7 : 9.9)] [Enter = col4]
+            val bottomRow = activeRows[3]
+            bottomRow.defaultHeight = calcBottomHeight
+            val bottomY = opPanelBottom + calcRowGap
+            val bKeys = bottomRow.mKeys
+            if (bKeys.size == 7) {
+                val col1InnerW = (colRights[1] - colLefts[1] - visibleGap).coerceAtLeast(2)
+                val commaW = (col1InnerW * (9.9f / 23.6f)).roundToInt().coerceAtLeast(1)
+                val col3InnerW = (colRights[3] - colLefts[3] - visibleGap).coerceAtLeast(2)
+                val eqW = (col3InnerW * (13.7f / 23.6f)).roundToInt().coerceAtLeast(1)
+
+                val bounds = arrayOf(
+                    colLefts[0] to colRights[0],                                       // ABC
+                    colLefts[1] to (colLefts[1] + commaW),                             // ,
+                    (colLefts[1] + commaW + visibleGap) to colRights[1],               // !?#
+                    colLefts[2] to colRights[2],                                       // 0
+                    colLefts[3] to (colLefts[3] + eqW),                                // =
+                    (colLefts[3] + eqW + visibleGap) to colRights[3],                  // .
+                    colLefts[4] to colRights[4]                                        // Enter
+                )
+                for (i in 0..6) {
+                    val key = bKeys[i]
+                    val (l, r) = bounds[i]
+                    key.x = l
+                    key.width = (r - l).coerceAtLeast(1)
+                    key.y = bottomY
+                    key.height = calcBottomHeight
+                    key.gap = if (i == 0) sideMargin else visibleGap
+                }
+            }
+
+            mDefaultWidth = (colRights[1] - colLefts[1]).coerceAtLeast(1)
+            mDefaultHeight = calcRowHeight
+            mDefaultHorizontalGap = visibleGap
             mMinWidth = mDisplayWidth
-            mHeight = maxBottomY + gapBelowRow4
+            mHeight = bottomY + calcBottomHeight + gapBelowRow4
             return
         }
 
